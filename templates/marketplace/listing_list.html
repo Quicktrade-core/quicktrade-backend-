@@ -1,0 +1,30 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="container">
+    <h2 class="neon-text mb-4">📦 Marketplace Listings</h2>
+    
+    <div class="row">
+        {% for listing in listings %}
+        <div class="col-md-4 mb-4">
+            <div class="card card-dark h-100">
+                {% if listing.image %}
+                <img src="{{ listing.image.url }}" class="card-img-top" alt="{{ listing.title }}">
+                {% endif %}
+                <div class="card-body">
+                    <h5 class="card-title text-success">{{ listing.title }}</h5>
+                    <p class="card-text text-muted">₦{{ listing.price|floatformat:2 }}</p>
+                    <p class="card-text small text-muted">
+                        <i class="fas fa-map-marker-alt"></i> {{ listing.calculated_distance|floatformat:1 }}km away
+                    </p>
+                    <a href="{% url 'marketplace:listing_detail' listing.id %}" class="btn btn-neon">View Details</a>
+                </div>
+            </div>
+        </div>
+        {% empty %}
+        <div class="col-12">
+            <p class="text-muted">No listings available.</p>
+        </div>
+        {% endfor %}
+    </div>
+</div>
+{% endblock %}
