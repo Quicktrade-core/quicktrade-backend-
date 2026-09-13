@@ -1,9 +1,11 @@
-
-# Create your models here.
+# marketplace/models.py
 from django.db import models
 from django.conf import settings
 from django.utils import timezone
 import uuid
+import cloudinary  # ✅ ADD THIS IMPORT
+from cloudinary.models import CloudinaryField
+
 
 class Listing(models.Model):
     # Core fields
@@ -20,7 +22,11 @@ class Listing(models.Model):
     # Metadata
     is_premium = models.BooleanField(default=False)
     available_now = models.BooleanField(default=True)
-    image = models.ImageField(upload_to='listings/', blank=True, null=True)
+    
+    # Cloudinary Image Field
+    image = CloudinaryField('image', blank=True, null=True)
+    image_public_id = models.CharField(max_length=255, blank=True, null=True)
+    
     image_quality = models.CharField(max_length=20, default='JPG Standard')
     video_quality = models.CharField(max_length=20, default='N/A')
     video_caption = models.TextField(blank=True)
@@ -51,7 +57,6 @@ class Listing(models.Model):
     
     def save(self, *args, **kwargs):
         if not self.id:
-            # Generate ID similar to original: list_{timestamp} or item_mvp_1
             import time
             self.id = f"list_{int(time.time()) % 10000}"
         super().save(*args, **kwargs)
@@ -62,7 +67,22 @@ class Listing(models.Model):
     @property
     def total_likes(self):
         return self.likes.count()
+    
+    @property
+    def image_url(self):
+        """Get Cloudinary URL with transformations"""
+        if self.image_public_id:
+            return cloudinary.CloudinaryImage(self.image_public_id).build_url(
+                transformation=[
+                    {'width': 500, 'height': 500, 'crop': 'fill'},
+                    {'quality': 'auto'},
+                    {'fetch_format': 'auto'}
+                ]
+            )
+        return None
 
+
+# ✅ ADD VideoListing Model (was missing)
 class VideoListing(models.Model):
     id = models.CharField(max_length=20, primary_key=True, editable=False)
     creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='videos')
@@ -103,6 +123,8 @@ class VideoListing(models.Model):
     def total_likes(self):
         return self.likes.count()
 
+
+# ✅ ADD Comment Model (was missing)
 class Comment(models.Model):
     id = models.CharField(max_length=10, primary_key=True, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
@@ -125,12 +147,6 @@ class Comment(models.Model):
             import random
             self.id = f"c{random.randint(1000, 9999)}"
         super().save(*args, **kwargs)
-
-class SearchLog(models.Model):
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, null=True, blank=True)
-    query = models.CharField(max_length=255)
-    results_count = models.IntegerField(default=0)
-    created_at = models.DateTimeField(auto_now_add=True)
     
-    class Meta:
-        db_table = 'marketplace_search_logs'
+    def __str__(self):
+        return f"{self.user.username}: {self.content[:30]}..."

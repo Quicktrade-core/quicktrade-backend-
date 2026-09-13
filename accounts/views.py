@@ -1,3 +1,4 @@
+# accounts/views.py
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth import login, authenticate, logout
 from django.contrib import messages
@@ -5,553 +6,644 @@ from django.contrib.auth.decorators import login_required
 from django.utils import timezone
 from django.http import JsonResponse
 from django.contrib.auth.hashers import check_password
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
 import datetime
+import json
 
 from core.models import User
 from accounts.models import OTPVerification, LoginAttempt
 from core.utils import (
-    validate_password_strength, 
-    generate_otp, 
+    validate_password_strength,
+    generate_otp,
     generate_otp_expiry,
     validate_email,
     is_account_locked,
     get_remaining_lock_time,
     format_lock_time,
     emit_notification,
-    initialize_mode_epoch_timer
+    initialize_mode_epoch_timer,
+    hash_pin,
 )
 from core.email_utils import send_otp_email, send_welcome_email
+from rest_framework.authtoken.models import Token
+
+
+# ============================================================================
+# HELPERS
+# ============================================================================
+
+def _parse_body(request):
+    """Return a dict from JSON or POST data."""
+    if request.content_type and 'application/json' in request.content_type:
+        try:
+            return json.loads(request.body or '{}')
+        except json.JSONDecodeError:
+            return {}
+    return request.POST
+
+
+def _user_payload(user):
+    return {
+        'id': user.id,
+        'email': user.email,
+        'first_name': user.first_name,
+        'last_name': user.last_name,
+        'current_mode': user.current_mode,
+        'primary_verified': user.primary_verified,
+        'profile_balance': str(user.profile_balance),
+        'cart_balance': str(user.cart_balance),
+    }
 
 
 # ============================================================================
 # REGISTRATION
 # ============================================================================
 
+@csrf_exempt
 def register_view(request):
-    """User registration with email validation and OTP verification"""
-    
-    # If user is already logged in, redirect to dashboard
+    """
+    User registration with email validation and OTP verification.
+    POST /accounts/register/
+    """
     if request.user.is_authenticated:
-        return redirect('core:dashboard')
-    
-    if request.method == 'POST':
-        first_name = request.POST.get('first_name', '').strip()
-        last_name = request.POST.get('last_name', '').strip()
-        email = request.POST.get('email', '').strip().lower()
-        password1 = request.POST.get('password1', '')
-        password2 = request.POST.get('password2', '')
-        
-        # Step 1: Validate email
-        if not validate_email(email):
-            messages.error(request, 'Invalid email format. Please enter a valid email address.')
-            return render(request, 'accounts/register.html')
-        
-        # Step 2: Check if user already exists
-        if User.objects.filter(email=email).exists():
-            messages.error(request, 'This email is already registered. Please sign in.')
-            return render(request, 'accounts/register.html')
-        
-        # Step 3: Check if passwords match
-        if password1 != password2:
-            messages.error(request, 'Passwords do not match. Please try again.')
-            return render(request, 'accounts/register.html')
-        
-        # Step 4: Validate password strength
-        is_valid, errors = validate_password_strength(password1)
-        if not is_valid:
-            for error in errors:
-                messages.error(request, error)
-            return render(request, 'accounts/register.html')
-        
-        # Step 5: Create user (inactive until OTP verification)
-        user = User.objects.create_user(
-            username=email,
-            email=email,
-            password=password1,
-            first_name=first_name,
-            last_name=last_name,
-            primary_verified=False,
-        )
-        
-        # Step 6: Generate and save OTP
-        otp_code = generate_otp()
-        OTPVerification.objects.create(
-            user=user,
-            code=otp_code,
-            expires_at=generate_otp_expiry(),
-            purpose='REGISTRATION'
-        )
-        
-        # Store user ID in session for OTP verification
-        request.session['pending_verification_user_id'] = user.id
-        
-        # Step 7: Send OTP via Resend
-        otp_result = send_otp_email(email, otp_code, purpose="registration")
-        
-        if otp_result['success']:
-            messages.success(request, f'Verification code sent to {email}. Please check your email.')
-            print(f"[OTP] Verification code for {email}: {otp_code}")  # For development
-        else:
-            messages.error(request, f'Failed to send verification email: {otp_result.get("error", "Unknown error")}')
-            # Don't delete the user, they can try again
-        
-        return redirect('accounts:verify_otp')
-    
-    return render(request, 'accounts/register.html')
+        return JsonResponse({'success': False, 'error': 'You are already logged in.'}, status=400)
+
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST request required for registration'}, status=405)
+
+    data = _parse_body(request)
+    first_name = (data.get('first_name') or '').strip()
+    last_name = (data.get('last_name') or '').strip()
+    email = (data.get('email') or '').strip().lower()
+    password1 = data.get('password', '')
+    password2 = data.get('password2') or data.get('confirm_password') or password1
+    phone = (data.get('phone') or '').strip()
+    current_mode = data.get('current_mode', 'Buyer')
+
+    # 1. Validate email
+    if not validate_email(email):
+        return JsonResponse({'success': False, 'error': 'Invalid email format. Please enter a valid email address.'}, status=400)
+
+    # 2. Check duplicate
+    if User.objects.filter(email=email).exists():
+        return JsonResponse({'success': False, 'error': 'This email is already registered. Please sign in.'}, status=400)
+
+    # 3. Passwords match
+    if password1 != password2:
+        return JsonResponse({'success': False, 'error': 'Passwords do not match. Please try again.'}, status=400)
+
+    # 4. Password strength
+    is_valid, errors = validate_password_strength(password1)
+    if not is_valid:
+        return JsonResponse({'success': False, 'error': errors[0] if errors else 'Password does not meet requirements.'}, status=400)
+
+    # 5. Create user (inactive until OTP verified)
+    user = User.objects.create_user(
+        username=email,
+        email=email,
+        password=password1,
+        first_name=first_name,
+        last_name=last_name,
+        current_mode=current_mode,
+        primary_verified=False,
+        is_active=False,  # <- block login until OTP verified
+    )
+
+    if phone:
+        user.phone = phone
+        user.save(update_fields=['phone'])
+
+    # 6. OTP
+    otp_code = generate_otp()
+    OTPVerification.objects.create(
+        user=user,
+        code=otp_code,
+        expires_at=generate_otp_expiry(),
+        purpose='REGISTRATION'
+    )
+
+    # 7. Send
+    otp_result = send_otp_email(email, otp_code, purpose="registration")
+
+    if otp_result['success']:
+        print(f"[OTP] Verification code for {email}: {otp_code}")
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'user_id': user.id,
+                'email': user.email,
+                'message': 'OTP sent successfully'
+            }
+        })
+
+    return JsonResponse({
+        'success': False,
+        'error': f'Failed to send verification email: {otp_result.get("error", "Unknown error")}'
+    }, status=500)
 
 
+@csrf_exempt
 def verify_otp_view(request):
-    """Verify OTP for registration"""
-    
-    user_id = request.session.get('pending_verification_user_id')
-    if not user_id:
-        messages.error(request, 'Session expired. Please register again.')
-        return redirect('accounts:register')
-    
-    user = get_object_or_404(User, id=user_id)
-    
-    # Check if user is already verified
+    """
+    Verify OTP for registration.
+    POST /accounts/verify-otp/
+    """
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST request required for OTP verification'}, status=405)
+
+    data = _parse_body(request)
+    email = (data.get('email') or '').strip().lower()
+    otp_code = (data.get('otp') or data.get('code') or '').strip()
+
+    if not email:
+        return JsonResponse({'success': False, 'error': 'Email is required'}, status=400)
+
+    try:
+        user = User.objects.get(email=email)
+    except User.DoesNotExist:
+        return JsonResponse({'success': False, 'error': 'User not found'}, status=404)
+
     if user.primary_verified:
-        messages.info(request, 'Your account is already verified. Please sign in.')
-        return redirect('accounts:sign_in')
-    
-    if request.method == 'POST':
-        otp_code = request.POST.get('otp', '').strip()
-        action = request.POST.get('action', '')
-        
-        # Resend OTP
-        if action == 'resend':
-            # Check if there's already an OTP that's still valid
-            existing_otp = OTPVerification.objects.filter(
-                user=user,
-                purpose='REGISTRATION',
-                verified=False
-            ).first()
-            
-            if existing_otp and existing_otp.is_valid():
-                messages.warning(request, 'Your current OTP is still valid. Please check your email.')
-            else:
-                # Create new OTP
-                new_otp = generate_otp()
-                OTPVerification.objects.create(
-                    user=user,
-                    code=new_otp,
-                    expires_at=generate_otp_expiry(),
-                    purpose='REGISTRATION'
-                )
-                
-                # Send new OTP via Resend
-                otp_result = send_otp_email(user.email, new_otp, purpose="registration")
-                
-                if otp_result['success']:
-                    messages.success(request, f'New OTP sent to {user.email}')
-                    print(f"[OTP] New verification code for {user.email}: {new_otp}")
-                else:
-                    messages.error(request, f'Failed to send OTP: {otp_result.get("error", "Unknown error")}')
-        
-        # Verify OTP
-        else:
-            otp = OTPVerification.objects.filter(
-                user=user,
-                code=otp_code,
-                purpose='REGISTRATION',
-                verified=False
-            ).first()
-            
-            if otp and otp.is_valid():
-                # Mark OTP as verified
-                otp.verified = True
-                otp.save()
-                
-                # Mark user as verified
-                user.primary_verified = True
-                user.save()
-                
-                # Send welcome email
-                send_welcome_email(user.email, user.first_name or user.username)
-                
-                # Log the user in
-                login(request, user)
-                
-                # Clean up session
-                request.session.pop('pending_verification_user_id', None)
-                
-                messages.success(request, 'Email verified successfully! Welcome to QuickTrade Metaverse.')
-                return redirect('accounts:select_mode')
-            
-            else:
-                if otp:
-                    messages.error(request, 'OTP has expired. Please request a new one.')
-                else:
-                    messages.error(request, 'Invalid OTP code. Please try again.')
-    
-    return render(request, 'accounts/verify_otp.html', {
-        'user': user,
-        'email': user.email
-    })
+        return JsonResponse({'success': False, 'error': 'User already verified'}, status=400)
 
+    otp = OTPVerification.objects.filter(
+        user=user,
+        code=otp_code,
+        purpose='REGISTRATION',
+        verified=False
+    ).first()
 
-# ============================================================================
-# LOGIN
-# ============================================================================
+    if otp and otp.is_valid():
+        otp.verified = True
+        otp.save(update_fields=['verified'])
 
-def sign_in_view(request):
-    """User login with email/phone and password"""
-    
-    if request.user.is_authenticated:
-        return redirect('core:dashboard')
-    
-    if request.method == 'POST':
-        identifier = request.POST.get('identifier', '').strip().lower()
-        password = request.POST.get('password', '')
-        remember_me = request.POST.get('remember_me', False)
-        
-        # Get client IP and user agent for logging
-        ip_address = request.META.get('REMOTE_ADDR')
-        user_agent = request.META.get('HTTP_USER_AGENT', '')
-        
-        # Try to find user by email
+        user.primary_verified = True
+        user.is_active = True  # <- activate the account now that email is confirmed
+        user.save(update_fields=['primary_verified', 'is_active'])
+
+        send_welcome_email(user.email, user.first_name or user.username)
+
+        login(request, user)
+        request.session.save()
+
+        token_key = None
         try:
-            user = User.objects.get(email=identifier)
-        except User.DoesNotExist:
-            # Try to find by phone (if phone field exists)
-            try:
-                user = User.objects.get(phone=identifier)
-            except (User.DoesNotExist, ValueError):
-                # Log failed attempt
-                LoginAttempt.objects.create(
-                    email=identifier,
-                    ip_address=ip_address,
-                    user_agent=user_agent,
-                    success=False
-                )
-                messages.error(request, 'Invalid email/phone or password.')
-                return render(request, 'accounts/sign_in.html')
-        
-        # Check if user is banned
-        if user.banned:
-            messages.error(request, 'Your account has been permanently banned. Please contact support.')
-            return render(request, 'accounts/sign_in.html')
-        
-        # Check if account is locked (too many failed attempts)
-        is_locked, lock_time = is_account_locked(user, 'withdraw_lock_until')
-        if is_locked:
-            remaining = get_remaining_lock_time(user, 'withdraw_lock_until')
-            messages.error(request, f'Account is locked. Please try again in {format_lock_time(remaining)}.')
-            return render(request, 'accounts/sign_in.html')
-        
-        # Verify password
-        if user.check_password(password):
-            # Update last activity
-            user.last_activity = timezone.now()
-            user.save()
-            
-            # Log successful attempt
-            LoginAttempt.objects.create(
-                user=user,
-                email=user.email,
-                ip_address=ip_address,
-                user_agent=user_agent,
-                success=True
-            )
-            
-            # Log the user in
-            login(request, user)
-            
-            # Set session expiry based on remember me
-            if remember_me:
-                request.session.set_expiry(1209600)  # 2 weeks
-            else:
-                request.session.set_expiry(3600)  # 1 hour
-            
-            # Check if user has selected mode
-            if not user.current_mode or user.current_mode == 'Buyer':
-                return redirect('accounts:select_mode')
-            
-            messages.success(request, f'Welcome back, {user.first_name}!')
-            return redirect('core:dashboard')
-        
-        else:
-            # Log failed attempt
-            LoginAttempt.objects.create(
-                user=user,
-                email=user.email,
-                ip_address=ip_address,
-                user_agent=user_agent,
-                success=False
-            )
-            
-            # Increment failed attempts (track in session)
-            failed_attempts = request.session.get('failed_login_attempts', 0) + 1
-            request.session['failed_login_attempts'] = failed_attempts
-            
-            # Lock account after 5 failed attempts
-            if failed_attempts >= 5:
-                user.withdraw_lock_until = timezone.now() + timezone.timedelta(minutes=30)
-                user.save()
-                messages.error(request, 'Too many failed login attempts. Account locked for 30 minutes.')
-                request.session['failed_login_attempts'] = 0
-            else:
-                messages.error(request, f'Invalid password. {5 - failed_attempts} attempts remaining.')
-            
-            return render(request, 'accounts/sign_in.html')
-    
-    return render(request, 'accounts/sign_in.html')
+            token, _ = Token.objects.get_or_create(user=user)
+            token_key = token.key
+        except Exception:
+            pass
+
+        payload = {
+            'success': True,
+            'data': {
+                'user': _user_payload(user),
+                'message': 'Email verified successfully!'
+            }
+        }
+        if token_key:
+            payload['data']['token'] = token_key
+
+        return JsonResponse(payload)
+
+    if otp:
+        return JsonResponse({'success': False, 'error': 'OTP has expired. Please request a new one.'}, status=400)
+    return JsonResponse({'success': False, 'error': 'Invalid OTP code. Please try again.'}, status=400)
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def resend_otp_view(request):
+    """
+    Resend OTP for registration.
+    POST /accounts/resend-otp/
+    """
+    data = _parse_body(request)
+    email = (data.get('email') or '').strip().lower()
+
+    if not email:
+        return JsonResponse({'success': False, 'error': 'Email is required'}, status=400)
+
+    try:
+        user = User.objects.get(email=email)
+    except User.DoesNotExist:
+        return JsonResponse({'success': False, 'error': 'User not found'}, status=404)
+
+    if user.primary_verified:
+        return JsonResponse({'success': False, 'error': 'User already verified'}, status=400)
+
+    otp_code = generate_otp()
+    OTPVerification.objects.create(
+        user=user,
+        code=otp_code,
+        expires_at=generate_otp_expiry(),
+        purpose='REGISTRATION'
+    )
+
+    otp_result = send_otp_email(email, otp_code, purpose="registration")
+
+    if otp_result['success']:
+        print(f"[OTP] New verification code for {email}: {otp_code}")
+        return JsonResponse({'success': True, 'message': 'OTP resent successfully'})
+
+    return JsonResponse({
+        'success': False,
+        'error': otp_result.get('error', 'Failed to send OTP')
+    }, status=500)
 
 
 # ============================================================================
-# LOGOUT
+# LOGIN / LOGOUT
 # ============================================================================
+
+@csrf_exempt
+def sign_in_view(request):
+    """
+    User login with email/phone + password.
+    POST /accounts/sign-in/
+    """
+    if request.user.is_authenticated:
+        user = request.user
+        return JsonResponse({
+            'success': True,
+            'message': 'Already logged in',
+            'data': {'user': _user_payload(user)}
+        })
+
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST request required for login'}, status=405)
+
+    data = _parse_body(request)
+    identifier = (data.get('identifier') or data.get('email') or '').strip().lower()
+    password = data.get('password', '')
+    remember_me = str(data.get('remember_me', '')).lower() in ('1', 'true', 'yes', 'on')
+
+    ip_address = request.META.get('REMOTE_ADDR')
+    user_agent = request.META.get('HTTP_USER_AGENT', '')
+
+    # Find user by email or phone
+    try:
+        user = User.objects.get(email=identifier)
+    except User.DoesNotExist:
+        try:
+            user = User.objects.get(phone=identifier)
+        except (User.DoesNotExist, ValueError):
+            LoginAttempt.objects.create(
+                email=identifier, ip_address=ip_address,
+                user_agent=user_agent, success=False
+            )
+            return JsonResponse({'success': False, 'error': 'Invalid email/phone or password.'}, status=400)
+
+    if user.banned:
+        return JsonResponse({'success': False, 'error': 'Your account has been permanently banned. Please contact support.'}, status=403)
+
+    # Block unverified accounts
+    if not user.primary_verified:
+        return JsonResponse({
+            'success': False,
+            'error': 'Email not verified. Please verify your OTP first.',
+            'code': 'EMAIL_NOT_VERIFIED',
+            'data': {'email': user.email}
+        }, status=403)
+
+    # Check lock (withdraw_lock_until)
+    is_locked, lock_time = is_account_locked(user, 'withdraw_lock_until')
+    if is_locked:
+        remaining = get_remaining_lock_time(user, 'withdraw_lock_until')
+        return JsonResponse({
+            'success': False,
+            'error': f'Account is locked. Please try again in {format_lock_time(remaining)}.'
+        }, status=403)
+
+    if not user.check_password(password):
+        LoginAttempt.objects.create(
+            user=user, email=user.email, ip_address=ip_address,
+            user_agent=user_agent, success=False
+        )
+        failed_attempts = request.session.get('failed_login_attempts', 0) + 1
+        request.session['failed_login_attempts'] = failed_attempts
+
+        if failed_attempts >= 5:
+            user.withdraw_lock_until = timezone.now() + timezone.timedelta(minutes=30)
+            user.save(update_fields=['withdraw_lock_until'])
+            request.session['failed_login_attempts'] = 0
+            return JsonResponse({
+                'success': False,
+                'error': 'Too many failed login attempts. Account locked for 30 minutes.'
+            }, status=403)
+
+        return JsonResponse({
+            'success': False,
+            'error': f'Invalid password. {5 - failed_attempts} attempts remaining.'
+        }, status=400)
+
+    # Success
+    user.last_activity = timezone.now()
+    user.save(update_fields=['last_activity'])
+
+    LoginAttempt.objects.create(
+        user=user, email=user.email, ip_address=ip_address,
+        user_agent=user_agent, success=True
+    )
+
+    login(request, user)
+    request.session['failed_login_attempts'] = 0
+    request.session.set_expiry(1209600 if remember_me else 3600)
+
+    token_key = None
+    try:
+        token, _ = Token.objects.get_or_create(user=user)
+        token_key = token.key
+    except Exception:
+        pass
+
+    payload = {
+        'success': True,
+        'data': {'user': _user_payload(user)},
+        'message': f'Welcome back, {user.first_name or user.username}!'
+    }
+    if token_key:
+        payload['data']['token'] = token_key
+
+    return JsonResponse(payload)
+
 
 @login_required
 def logout_view(request):
-    """User logout"""
-    
-    # Update last activity before logout
+    """POST /accounts/logout/"""
     request.user.last_activity = timezone.now()
-    request.user.save()
-    
+    request.user.save(update_fields=['last_activity'])
+
+    try:
+        Token.objects.filter(user=request.user).delete()
+    except Exception:
+        pass
+
     logout(request)
-    messages.success(request, 'You have been logged out successfully.')
-    return redirect('accounts:sign_in')
+    return JsonResponse({'success': True, 'message': 'You have been logged out successfully.'})
 
 
 # ============================================================================
 # MODE SELECTION
 # ============================================================================
 
-@login_required
+@csrf_exempt
 def select_mode_view(request):
-    """Select user mode (Buyer, Seller, Hybrid) and gender"""
-    
+    """
+    Select user mode (Buyer / Seller / Hybrid).
+    POST /accounts/select-mode/
+    Accepts session OR 'Authorization: Token <key>'.
+    """
     user = request.user
-    
-    if request.method == 'POST':
-        mode = request.POST.get('mode')
-        gender = request.POST.get('gender')
-        
-        # Validate mode
-        if mode not in ['Buyer', 'Seller', 'Hybrid']:
-            messages.error(request, 'Invalid mode selected.')
-            return render(request, 'accounts/select_mode.html')
-        
-        # Validate gender
-        if gender not in ['Male', 'Female', 'Custom']:
-            messages.error(request, 'Invalid gender selected.')
-            return render(request, 'accounts/select_mode.html')
-        
-        # Update user
-        user.current_mode = mode
-        user.gender = gender
-        user.save()
-        
-        # Initialize reputation epoch
-        initialize_mode_epoch_timer(user)
-        
-        # Send welcome notification
-        emit_notification(
-            user,
-            f'Welcome to QuickTrade Metaverse! You are now in {mode} mode.',
-            'WELCOME'
-        )
-        
-        messages.success(request, f'Mode set to {mode}. Welcome to QuickTrade!')
-        return redirect('core:dashboard')
-    
-    return render(request, 'accounts/select_mode.html')
 
-
-# ============================================================================
-# PASSWORD MANAGEMENT
-# ============================================================================
-
-def forgotten_password_gate(request):
-    """Forgotten password recovery with OTP"""
-    
-    if request.user.is_authenticated:
-        return redirect('core:dashboard')
-    
-    if request.method == 'POST':
-        email = request.POST.get('email', '').strip().lower()
-        action = request.POST.get('action', '')
-        
-        # Validate email
-        if not validate_email(email):
-            messages.error(request, 'Please enter a valid email address.')
-            return render(request, 'accounts/forgotten_password.html')
-        
-        # Check if user exists
-        try:
-            user = User.objects.get(email=email)
-        except User.DoesNotExist:
-            messages.error(request, 'No account found with this email address.')
-            return render(request, 'accounts/forgotten_password.html')
-        
-        # Check if user is locked
-        if user.banned:
-            messages.error(request, 'This account has been permanently banned.')
-            return render(request, 'accounts/forgotten_password.html')
-        
-        # Option 1: OTP-based recovery
-        if action == 'otp':
-            # Generate OTP
-            otp_code = generate_otp()
-            OTPVerification.objects.create(
-                user=user,
-                code=otp_code,
-                expires_at=generate_otp_expiry(),
-                purpose='PASSWORD_RESET'
-            )
-            
-            # Store user ID in session
-            request.session['password_reset_user_id'] = user.id
-            
-            # Send OTP via Resend
-            otp_result = send_otp_email(email, otp_code, purpose="password_reset")
-            
-            if otp_result['success']:
-                messages.success(request, f'OTP sent to {email}. Please check your email.')
-                print(f"[OTP] Password reset code for {email}: {otp_code}")
-            else:
-                messages.error(request, f'Failed to send OTP: {otp_result.get("error", "Unknown error")}')
-            
-            return redirect('accounts:reset_password_with_otp')
-        
-        # Option 2: PIN-based recovery
-        elif action == 'pin':
-            pin = request.POST.get('pin', '').strip()
-            
-            if user.pin == pin:
-                # Store user ID in session
-                request.session['password_reset_user_id'] = user.id
-                request.session['pin_verified'] = True
-                
-                messages.success(request, 'PIN verified. Please enter your new password.')
-                return render(request, 'accounts/reset_password_confirm.html', {'user': user})
-            else:
-                messages.error(request, 'Invalid PIN. Please try again.')
-                return render(request, 'accounts/forgotten_password.html', {'user': user})
-    
-    return render(request, 'accounts/forgotten_password.html')
-
-
-def reset_password_with_otp(request):
-    """Reset password using OTP verification"""
-    
-    user_id = request.session.get('password_reset_user_id')
-    if not user_id:
-        messages.error(request, 'Session expired. Please start over.')
-        return redirect('accounts:forgotten_password')
-    
-    user = get_object_or_404(User, id=user_id)
-    
-    if request.method == 'POST':
-        otp_code = request.POST.get('otp', '').strip()
-        new_password = request.POST.get('new_password', '')
-        confirm_password = request.POST.get('confirm_password', '')
-        action = request.POST.get('action', '')
-        
-        # Resend OTP
-        if action == 'resend':
-            new_otp = generate_otp()
-            OTPVerification.objects.create(
-                user=user,
-                code=new_otp,
-                expires_at=generate_otp_expiry(),
-                purpose='PASSWORD_RESET'
-            )
-            
-            # Send new OTP via Resend
-            otp_result = send_otp_email(user.email, new_otp, purpose="password_reset")
-            
-            if otp_result['success']:
-                messages.success(request, f'New OTP sent to {user.email}')
-                print(f"[OTP] New password reset code for {user.email}: {new_otp}")
-            else:
-                messages.error(request, f'Failed to send OTP: {otp_result.get("error", "Unknown error")}')
-            
-            return render(request, 'accounts/reset_password_otp.html', {'user': user})
-        
-        # Verify OTP and reset password
-        otp = OTPVerification.objects.filter(
-            user=user,
-            code=otp_code,
-            purpose='PASSWORD_RESET',
-            verified=False
-        ).first()
-        
-        if otp and otp.is_valid():
-            # Validate new password
-            if new_password != confirm_password:
-                messages.error(request, 'Passwords do not match.')
-                return render(request, 'accounts/reset_password_otp.html', {'user': user})
-            
-            is_valid, errors = validate_password_strength(new_password)
-            if not is_valid:
-                for error in errors:
-                    messages.error(request, error)
-                return render(request, 'accounts/reset_password_otp.html', {'user': user})
-            
-            # Update password
-            user.set_password(new_password)
-            user.save()
-            
-            # Mark OTP as verified
-            otp.verified = True
-            otp.save()
-            
-            # Clean up session
-            request.session.pop('password_reset_user_id', None)
-            
-            messages.success(request, 'Password reset successfully! Please sign in with your new password.')
-            return redirect('accounts:sign_in')
-        
+    if not user.is_authenticated:
+        auth_header = request.headers.get('Authorization', '')
+        if auth_header.startswith('Token '):
+            token_key = auth_header.split(' ', 1)[1].strip()
+            try:
+                token = Token.objects.get(key=token_key)
+                user = token.user
+                request.user = user
+            except Token.DoesNotExist:
+                return JsonResponse({'success': False, 'error': 'Invalid or expired token. Please login again.'}, status=401)
         else:
-            messages.error(request, 'Invalid or expired OTP. Please try again.')
-    
-    return render(request, 'accounts/reset_password_otp.html', {'user': user})
+            return JsonResponse({'success': False, 'error': 'You must be logged in to select a mode.'}, status=401)
+
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
+
+    data = _parse_body(request)
+    mode = data.get('mode')
+    gender = data.get('gender', 'Male')
+
+    if mode not in ['Buyer', 'Seller']:
+        return JsonResponse({'success': False, 'error': 'Invalid mode selected. Must be Buyer or Seller.'}, status=400)
+
+    user.current_mode = mode
+    if gender:
+        user.gender = gender
+    user.save(update_fields=['current_mode', 'gender'])
+
+    initialize_mode_epoch_timer(user)
+
+    emit_notification(
+        user,
+        f'Welcome to QuickTrade Metaverse! You are now in {mode} mode.',
+        'WELCOME'
+    )
+
+    return JsonResponse({
+        'success': True,
+        'message': f'Mode set to {mode}',
+        'data': {'current_mode': user.current_mode, 'gender': user.gender}
+    })
+
+
+# ============================================================================
+# PASSWORD MANAGEMENT (JSON)
+# ============================================================================
+
+@csrf_exempt
+def forgotten_password_gate(request):
+    """
+    Request a password reset OTP.
+    POST /accounts/forgot-password/
+    Body: { "email": "..." }
+    """
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
+
+    data = _parse_body(request)
+    email = (data.get('email') or '').strip().lower()
+
+    if not validate_email(email):
+        return JsonResponse({'success': False, 'error': 'Please enter a valid email address.'}, status=400)
+
+    try:
+        user = User.objects.get(email=email)
+    except User.DoesNotExist:
+        # Don't leak existence — return generic success
+        return JsonResponse({'success': True, 'message': 'If that email exists, an OTP has been sent.'})
+
+    if user.banned:
+        return JsonResponse({'success': False, 'error': 'This account has been permanently banned.'}, status=403)
+
+    otp_code = generate_otp()
+    OTPVerification.objects.create(
+        user=user,
+        code=otp_code,
+        expires_at=generate_otp_expiry(),
+        purpose='PASSWORD_RESET'
+    )
+
+    request.session['password_reset_user_id'] = user.id
+
+    otp_result = send_otp_email(email, otp_code, purpose="password_reset")
+    if otp_result['success']:
+        print(f"[OTP] Password reset code for {email}: {otp_code}")
+        return JsonResponse({'success': True, 'message': f'OTP sent to {email}.'})
+
+    return JsonResponse({'success': False, 'error': otp_result.get('error', 'Failed to send OTP')}, status=500)
+
+
+@csrf_exempt
+def reset_password_with_otp(request):
+    """
+    Reset password using OTP.
+    POST /accounts/reset-password-otp/
+    Body: { "email", "otp", "new_password", "confirm_password" }
+    """
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
+
+    data = _parse_body(request)
+    email = (data.get('email') or '').strip().lower()
+    otp_code = (data.get('otp') or '').strip()
+    new_password = data.get('new_password', '')
+    confirm_password = data.get('confirm_password', '')
+
+    if not (email and otp_code and new_password):
+        return JsonResponse({'success': False, 'error': 'email, otp, new_password are required'}, status=400)
+
+    if new_password != confirm_password:
+        return JsonResponse({'success': False, 'error': 'Passwords do not match.'}, status=400)
+
+    is_valid, errors = validate_password_strength(new_password)
+    if not is_valid:
+        return JsonResponse({'success': False, 'error': errors[0] if errors else 'Password too weak.'}, status=400)
+
+    try:
+        user = User.objects.get(email=email)
+    except User.DoesNotExist:
+        return JsonResponse({'success': False, 'error': 'Invalid request.'}, status=400)
+
+    otp = OTPVerification.objects.filter(
+        user=user, code=otp_code, purpose='PASSWORD_RESET', verified=False
+    ).first()
+
+    if not otp or not otp.is_valid():
+        return JsonResponse({'success': False, 'error': 'Invalid or expired OTP.'}, status=400)
+
+    user.set_password(new_password)
+    user.save(update_fields=['password'])
+
+    otp.verified = True
+    otp.save(update_fields=['verified'])
+
+    request.session.pop('password_reset_user_id', None)
+
+    return JsonResponse({'success': True, 'message': 'Password reset successfully. Please sign in.'})
 
 
 @login_required
+@csrf_exempt
 def change_password_view(request):
-    """Change password with current password verification"""
-    
+    """
+    Change password with current password verification.
+    POST /accounts/change-password/
+    Body: { "current_password", "new_password", "confirm_password" }
+    """
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
+
+    data = _parse_body(request)
+    current_password = data.get('current_password', '')
+    new_password = data.get('new_password', '')
+    confirm_password = data.get('confirm_password', '')
+
     user = request.user
-    
-    if request.method == 'POST':
-        current_password = request.POST.get('current_password', '')
-        new_password = request.POST.get('new_password', '')
-        confirm_password = request.POST.get('confirm_password', '')
-        
-        # Verify current password
-        if not user.check_password(current_password):
-            messages.error(request, 'Current password is incorrect.')
-            return render(request, 'accounts/change_password.html')
-        
-        # Verify new passwords match
-        if new_password != confirm_password:
-            messages.error(request, 'New passwords do not match.')
-            return render(request, 'accounts/change_password.html')
-        
-        # Validate new password strength
-        is_valid, errors = validate_password_strength(new_password)
-        if not is_valid:
-            for error in errors:
-                messages.error(request, error)
-            return render(request, 'accounts/change_password.html')
-        
-        # Update password
-        user.set_password(new_password)
-        user.save()
-        
-        # Send notification
-        emit_notification(
-            user,
-            'Your password has been changed successfully.',
-            'SECURITY'
-        )
-        
-        messages.success(request, 'Password changed successfully!')
-        return redirect('accounts:change_password')
-    
-    return render(request, 'accounts/change_password.html')
+
+    if not user.check_password(current_password):
+        return JsonResponse({'success': False, 'error': 'Current password is incorrect.'}, status=400)
+
+    if new_password != confirm_password:
+        return JsonResponse({'success': False, 'error': 'New passwords do not match.'}, status=400)
+
+    is_valid, errors = validate_password_strength(new_password)
+    if not is_valid:
+        return JsonResponse({'success': False, 'error': errors[0] if errors else 'Password too weak.'}, status=400)
+
+    user.set_password(new_password)
+    user.save(update_fields=['password'])
+
+    emit_notification(user, 'Your password has been changed successfully.', 'SECURITY')
+
+    return JsonResponse({'success': True, 'message': 'Password changed successfully!'})
+
+
+# ============================================================================
+# PIN MANAGEMENT (JSON — used by frontend for money movement)
+# ============================================================================
+
+@login_required
+@csrf_exempt
+def set_pin_view(request):
+    """
+    Set or change the transaction PIN.
+    POST /accounts/set-pin/
+    Body: { "pin": "123456", "confirm_pin": "123456", "current_pin": "..." }
+    current_pin required if a PIN already exists
+    """
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
+
+    data = _parse_body(request)
+    pin = str(data.get('pin', '')).strip()
+    confirm_pin = str(data.get('confirm_pin', '')).strip()
+    current_pin = str(data.get('current_pin', '')).strip()
+
+    if not (pin.isdigit() and len(pin) == 6):
+        return JsonResponse({'success': False, 'error': 'PIN must be exactly 6 digits.'}, status=400)
+
+    if pin != confirm_pin:
+        return JsonResponse({'success': False, 'error': 'PINs do not match.'}, status=400)
+
+    user = request.user
+    existing = getattr(user, 'pin', None)
+
+    # If a real PIN already exists, require current PIN
+    if existing and existing not in ('000000', ''):
+        from core.utils import check_pin
+        if not check_pin(user, current_pin):
+            return JsonResponse({'success': False, 'error': 'Current PIN is incorrect.'}, status=400)
+
+    user.pin = hash_pin(pin)
+    user.save(update_fields=['pin'])
+
+    emit_notification(user, 'Transaction PIN updated successfully.', 'SECURITY')
+
+    return JsonResponse({'success': True, 'message': 'Transaction PIN set successfully.'})
+
+
+@login_required
+@csrf_exempt
+def verify_pin_view(request):
+    """
+    Verify the user's transaction PIN (useful before a sensitive action).
+    POST /accounts/verify-pin/
+    Body: { "pin": "123456" }
+    """
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
+
+    data = _parse_body(request)
+    pin = str(data.get('pin', '')).strip()
+
+    from core.utils import check_pin
+    if check_pin(request.user, pin):
+        return JsonResponse({'success': True, 'message': 'PIN verified.'})
+
+    return JsonResponse({'success': False, 'error': 'Invalid PIN.'}, status=400)
+
+
+@login_required
+def pin_status_view(request):
+    """
+    Returns whether the user has a PIN configured (so the frontend can decide
+    whether to show 'set PIN' or 'enter PIN').
+    GET /accounts/pin-status/
+    """
+    user = request.user
+    pin = getattr(user, 'pin', None)
+    configured = bool(pin and pin not in ('000000', ''))
+    return JsonResponse({'success': True, 'data': {'pin_configured': configured}})

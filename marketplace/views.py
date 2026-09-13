@@ -1,241 +1,423 @@
+# marketplace/views.py
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
 from django.http import JsonResponse
 from django.db import models
 from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
 import random
 import math
+import json
+import cloudinary.uploader
 
 from core.models import User
 from .models import Listing, VideoListing, Comment
 from social.models import Notification
-from transactions.models import CartItem, Deal
 from core.utils import (
     emit_notification, 
     is_content_safe, 
-    parse_and_clean_hashtags,
-    get_scrolling_mvp_ticker
+    parse_and_clean_hashtags
 )
 
 
 # ============================================================================
-# LISTING VIEWS
+# LISTING VIEWS - API ENDPOINTS
 # ============================================================================
 
-@login_required
+@csrf_exempt
 def listing_list(request):
-    """Display all listings"""
+    """
+    Get all listings - API endpoint
+    GET /marketplace/listings/
+    """
+    if request.method != 'GET':
+        return JsonResponse({
+            'success': False,
+            'error': 'GET request required'
+        }, status=405)
+    
+    # Get all available listings
     listings = Listing.objects.filter(available_now=True).order_by('-created_at')
     
-    # Get user profile for distance calculation
-    try:
-        from user_profiles.models import Profile
-        profile, _ = Profile.objects.get_or_create(user=request.user)
-        ux = profile.default_latitude
-        uy = profile.default_longitude
-        
-        for listing in listings:
-            dx = listing.x - ux
-            dy = listing.y - uy
-            listing.calculated_distance = math.sqrt(dx**2 + dy**2) * 100
-    except:
-        pass
+    # Calculate distance if user is authenticated
+    user_location = None
+    if request.user.is_authenticated:
+        try:
+            from user_profiles.models import Profile
+            profile, _ = Profile.objects.get_or_create(user=request.user)
+            user_location = {
+                'x': profile.default_latitude,
+                'y': profile.default_longitude
+            }
+        except:
+            pass
     
-    context = {
-        'listings': listings,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/listing_list.html', context)
+    # Prepare response data
+    listings_data = []
+    for listing in listings:
+        # Calculate distance
+        distance = None
+        if user_location:
+            dx = listing.x - user_location['x']
+            dy = listing.y - user_location['y']
+            distance = math.sqrt(dx**2 + dy**2) * 100
+        
+        listings_data.append({
+            'id': listing.id,
+            'title': listing.title,
+            'description': listing.description,
+            'price': str(listing.price),
+            'image_url': listing.image_url,
+            'image_public_id': listing.image_public_id,
+            'seller': {
+                'id': listing.seller.id,
+                'name': listing.seller.get_full_name() or listing.seller.username,
+                'email': listing.seller.email,
+                'rating': listing.seller_rating,
+            },
+            'seller_rating': listing.seller_rating,
+            'seller_integrity': listing.seller_integrity,
+            'is_premium': listing.is_premium,
+            'available_now': listing.available_now,
+            'hashtags': listing.hashtags,
+            'likes_count': listing.likes.count(),
+            'views': listing.views,
+            'created_at': listing.created_at.isoformat(),
+            'distance': round(distance, 2) if distance else None,
+        })
+    
+    return JsonResponse({
+        'success': True,
+        'count': len(listings_data),
+        'listings': listings_data
+    })
 
 
-@login_required
+@csrf_exempt
 def listing_detail(request, listing_id):
-    """Display a single listing"""
+    """
+    Get a single listing - API endpoint
+    GET /marketplace/listings/{id}/
+    """
+    if request.method != 'GET':
+        return JsonResponse({
+            'success': False,
+            'error': 'GET request required'
+        }, status=405)
+    
     listing = get_object_or_404(Listing, id=listing_id)
     
     # Increment view count
     listing.views = (listing.views or 0) + 1
     listing.save()
     
-    # Get comments
-    comments = listing.comments.all().order_by('-created_at')
-    
-    context = {
-        'listing': listing,
-        'comments': comments,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/listing_detail.html', context)
-
-
-@login_required
-def listing_create(request):
-    """Create a new listing"""
-    if request.user.current_mode == 'Buyer':
-        messages.error(request, 'Buyers cannot create listings. Switch to Seller or Hybrid mode.')
-        return redirect('core:dashboard')
-    
-    if request.method == 'POST':
-        title = request.POST.get('title')
-        description = request.POST.get('description')
-        price = request.POST.get('price')
-        image = request.FILES.get('image')
-        hashtags = request.POST.get('hashtags', '')
-        is_premium = request.POST.get('is_premium') == 'on'
-        
-        # Validate
-        if not title or not price:
-            messages.error(request, 'Title and price are required')
-            return render(request, 'marketplace/listing_create.html')
-        
-        try:
-            price = float(price)
-        except ValueError:
-            messages.error(request, 'Invalid price format')
-            return render(request, 'marketplace/listing_create.html')
-        
-        # Content safety check
-        if not is_content_safe(description):
-            messages.error(request, 'Content contains prohibited terms')
-            return render(request, 'marketplace/listing_create.html')
-        
-        # Get user coordinates
+    # Calculate distance if user is authenticated
+    distance = None
+    if request.user.is_authenticated:
         try:
             from user_profiles.models import Profile
             profile, _ = Profile.objects.get_or_create(user=request.user)
-            x = profile.default_latitude
-            y = profile.default_longitude
+            dx = listing.x - profile.default_latitude
+            dy = listing.y - profile.default_longitude
+            distance = math.sqrt(dx**2 + dy**2) * 100
         except:
-            x = 6.5244
-            y = 3.3792
-        
-        # Create listing
-        listing = Listing.objects.create(
-            seller=request.user,
-            title=title,
-            description=description,
-            price=price,
-            image=image,
-            x=x,
-            y=y,
-            is_premium=is_premium,
-            seller_name=request.user.get_full_name() or request.user.username,
-            seller_rating=request.user.trust_rating / 20 if request.user.trust_rating else 4.8,
-            seller_integrity=request.user.trust_rating or 95.0,
-        )
-        
-        # Add hashtags
-        if hashtags:
-            listing.hashtags = parse_and_clean_hashtags(hashtags)
-            listing.save()
-        
-        emit_notification(
-            request.user,
-            f'Your listing "{title}" has been published!',
-            'SYSTEM'
-        )
-        
-        messages.success(request, 'Listing created successfully!')
-        return redirect('marketplace:listing_detail', listing_id=listing.id)
+            pass
     
-    return render(request, 'marketplace/listing_create.html')
+    # Get comments
+    comments = listing.comments.all().order_by('-created_at')[:10]
+    comments_data = []
+    for comment in comments:
+        comments_data.append({
+            'id': comment.id,
+            'user': {
+                'id': comment.user.id,
+                'name': comment.user.get_full_name() or comment.user.username,
+            },
+            'content': comment.content,
+            'created_at': comment.created_at.isoformat(),
+        })
+    
+    # Prepare response
+    response_data = {
+        'success': True,
+        'listing': {
+            'id': listing.id,
+            'title': listing.title,
+            'description': listing.description,
+            'price': str(listing.price),
+            'image_url': listing.image_url,
+            'image_public_id': listing.image_public_id,
+            'seller': {
+                'id': listing.seller.id,
+                'name': listing.seller.get_full_name() or listing.seller.username,
+                'email': listing.seller.email,
+                'rating': listing.seller_rating,
+                'integrity': listing.seller_integrity,
+            },
+            'seller_rating': listing.seller_rating,
+            'seller_integrity': listing.seller_integrity,
+            'is_premium': listing.is_premium,
+            'available_now': listing.available_now,
+            'hashtags': listing.hashtags,
+            'likes_count': listing.likes.count(),
+            'views': listing.views,
+            'created_at': listing.created_at.isoformat(),
+            'distance': round(distance, 2) if distance else None,
+            'comments': comments_data,
+        }
+    }
+    
+    return JsonResponse(response_data)
 
 
+@csrf_exempt
+@login_required
+def listing_create(request):
+    """
+    Create a new listing - API endpoint
+    POST /marketplace/listings/create/
+    """
+    # Check if user is a seller
+    if request.user.current_mode == 'Buyer':
+        return JsonResponse({
+            'success': False,
+            'error': 'Buyers cannot create listings. Switch to Seller or Hybrid mode.'
+        }, status=403)
+    
+    if request.method != 'POST':
+        return JsonResponse({
+            'success': False,
+            'error': 'POST request required'
+        }, status=405)
+    
+    # Parse JSON data
+    try:
+        if request.content_type and 'application/json' in request.content_type:
+            data = json.loads(request.body)
+        else:
+            data = request.POST
+    except:
+        return JsonResponse({
+            'success': False,
+            'error': 'Invalid JSON data'
+        }, status=400)
+    
+    title = data.get('title', '').strip()
+    description = data.get('description', '').strip()
+    price = data.get('price')
+    image_url = data.get('image_url', '')
+    image_public_id = data.get('image_public_id', '')
+    hashtags = data.get('hashtags', '')
+    is_premium = data.get('is_premium', False)
+    
+    # Validate required fields
+    if not title:
+        return JsonResponse({'success': False, 'error': 'Title is required'}, status=400)
+    if not price:
+        return JsonResponse({'success': False, 'error': 'Price is required'}, status=400)
+    
+    try:
+        price = float(price)
+    except ValueError:
+        return JsonResponse({'success': False, 'error': 'Invalid price format'}, status=400)
+    
+    # Content safety check
+    if not is_content_safe(description):
+        return JsonResponse({
+            'success': False,
+            'error': 'Content contains prohibited terms'
+        }, status=400)
+    
+    # Get user coordinates
+    try:
+        from user_profiles.models import Profile
+        profile, _ = Profile.objects.get_or_create(user=request.user)
+        x = profile.default_latitude
+        y = profile.default_longitude
+    except:
+        x = 6.5244
+        y = 3.3792
+    
+    # Create listing
+    listing = Listing.objects.create(
+        seller=request.user,
+        title=title,
+        description=description,
+        price=price,
+        x=x,
+        y=y,
+        is_premium=is_premium,
+        seller_rating=request.user.trust_rating / 20 if request.user.trust_rating else 4.8,
+        seller_integrity=request.user.trust_rating or 95.0,
+    )
+    
+    # Add hashtags
+    if hashtags:
+        if isinstance(hashtags, str):
+            listing.hashtags = parse_and_clean_hashtags(hashtags)
+        else:
+            listing.hashtags = hashtags
+        listing.save()
+    
+    # Send notification
+    emit_notification(
+        request.user,
+        f'Your listing "{title}" has been published!',
+        'SYSTEM'
+    )
+    
+    return JsonResponse({
+        'success': True,
+        'message': 'Listing created successfully!',
+        'data': {
+            'id': listing.id,
+            'title': listing.title,
+            'price': str(listing.price),
+            'image_url': listing.image_url,
+        }
+    })
+
+
+@csrf_exempt
 @login_required
 def listing_edit(request, listing_id):
-    """Edit a listing"""
+    """
+    Edit a listing - API endpoint
+    PUT /marketplace/listings/{id}/edit/
+    """
     listing = get_object_or_404(Listing, id=listing_id)
     
     # Check ownership
     if listing.seller != request.user:
-        messages.error(request, 'You do not have permission to edit this listing.')
-        return redirect('marketplace:listing_detail', listing_id=listing.id)
+        return JsonResponse({
+            'success': False,
+            'error': 'You do not have permission to edit this listing.'
+        }, status=403)
     
-    if request.method == 'POST':
-        title = request.POST.get('title')
-        description = request.POST.get('description')
-        price = request.POST.get('price')
-        image = request.FILES.get('image')
-        hashtags = request.POST.get('hashtags', '')
-        is_premium = request.POST.get('is_premium') == 'on'
-        
-        # Validate
-        if not title or not price:
-            messages.error(request, 'Title and price are required')
-            return render(request, 'marketplace/listing_edit.html', {'listing': listing})
-        
-        try:
-            price = float(price)
-        except ValueError:
-            messages.error(request, 'Invalid price format')
-            return render(request, 'marketplace/listing_edit.html', {'listing': listing})
-        
-        # Update listing
+    if request.method != 'PUT' and request.method != 'POST':
+        return JsonResponse({
+            'success': False,
+            'error': 'PUT or POST request required'
+        }, status=405)
+    
+    # Parse JSON data
+    try:
+        if request.content_type and 'application/json' in request.content_type:
+            data = json.loads(request.body)
+        else:
+            data = request.POST
+    except:
+        return JsonResponse({
+            'success': False,
+            'error': 'Invalid JSON data'
+        }, status=400)
+    
+    title = data.get('title', '').strip()
+    description = data.get('description', '').strip()
+    price = data.get('price')
+    hashtags = data.get('hashtags', '')
+    is_premium = data.get('is_premium', False)
+    available_now = data.get('available_now', True)
+    
+    # Validate
+    if title:
         listing.title = title
+    if description:
         listing.description = description
-        listing.price = price
-        listing.is_premium = is_premium
-        
-        if image:
-            listing.image = image
-        
-        if hashtags:
-            listing.hashtags = parse_and_clean_hashtags(hashtags)
-        
-        listing.save()
-        
-        emit_notification(
-            request.user,
-            f'Your listing "{title}" has been updated!',
-            'SYSTEM'
-        )
-        
-        messages.success(request, 'Listing updated successfully!')
-        return redirect('marketplace:listing_detail', listing_id=listing.id)
+    if price:
+        try:
+            listing.price = float(price)
+        except ValueError:
+            return JsonResponse({'success': False, 'error': 'Invalid price format'}, status=400)
     
-    context = {
-        'listing': listing,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/listing_edit.html', context)
+    listing.is_premium = is_premium
+    listing.available_now = available_now
+    
+    if hashtags:
+        if isinstance(hashtags, str):
+            listing.hashtags = parse_and_clean_hashtags(hashtags)
+        else:
+            listing.hashtags = hashtags
+    
+    listing.save()
+    
+    emit_notification(
+        request.user,
+        f'Your listing "{listing.title}" has been updated!',
+        'SYSTEM'
+    )
+    
+    return JsonResponse({
+        'success': True,
+        'message': 'Listing updated successfully!',
+        'data': {
+            'id': listing.id,
+            'title': listing.title,
+        }
+    })
 
 
+@csrf_exempt
 @login_required
 def listing_delete(request, listing_id):
-    """Delete a listing"""
+    """
+    Delete a listing - API endpoint
+    DELETE /marketplace/listings/{id}/delete/
+    """
     listing = get_object_or_404(Listing, id=listing_id)
     
     # Check ownership
     if listing.seller != request.user:
-        messages.error(request, 'You do not have permission to delete this listing.')
-        return redirect('marketplace:listing_detail', listing_id=listing.id)
+        return JsonResponse({
+            'success': False,
+            'error': 'You do not have permission to delete this listing.'
+        }, status=403)
     
-    if request.method == 'POST':
-        title = listing.title
-        listing.delete()
-        
-        emit_notification(
-            request.user,
-            f'Your listing "{title}" has been deleted.',
-            'SYSTEM'
-        )
-        
-        messages.success(request, 'Listing deleted successfully!')
-        return redirect('marketplace:listing_list')
+    if request.method != 'DELETE':
+        return JsonResponse({
+            'success': False,
+            'error': 'DELETE request required'
+        }, status=405)
     
-    context = {
-        'listing': listing,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/listing_delete.html', context)
+    title = listing.title
+    
+    # Delete image from Cloudinary
+    if listing.image_public_id:
+        try:
+            cloudinary.uploader.destroy(listing.image_public_id)
+        except:
+            pass
+    
+    listing.delete()
+    
+    emit_notification(
+        request.user,
+        f'Your listing "{title}" has been deleted.',
+        'SYSTEM'
+    )
+    
+    return JsonResponse({
+        'success': True,
+        'message': 'Listing deleted successfully!'
+    })
 
 
+@csrf_exempt
 @login_required
 def toggle_like(request, listing_id):
-    """Toggle like on a listing"""
+    """
+    Toggle like on a listing - API endpoint
+    POST /marketplace/listings/{id}/like/
+    """
     listing = get_object_or_404(Listing, id=listing_id)
     user = request.user
+    
+    if request.method != 'POST':
+        return JsonResponse({
+            'success': False,
+            'error': 'POST request required'
+        }, status=405)
     
     if user in listing.likes.all():
         listing.likes.remove(user)
@@ -254,35 +436,67 @@ def toggle_like(request, listing_id):
                 listing=listing
             )
     
-    # Return JSON response if AJAX request
-    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-        return JsonResponse({
-            'liked': liked,
-            'likes_count': listing.likes.count()
-        })
-    
-    return redirect('marketplace:listing_detail', listing_id=listing.id)
+    return JsonResponse({
+        'success': True,
+        'liked': liked,
+        'likes_count': listing.likes.count()
+    })
 
 
 # ============================================================================
-# VIDEO VIEWS
+# VIDEO VIEWS - ADD THESE
 # ============================================================================
 
-@login_required
+@csrf_exempt
 def video_list(request):
-    """Display all videos"""
+    """
+    Get all videos - API endpoint
+    GET /marketplace/videos/
+    """
+    if request.method != 'GET':
+        return JsonResponse({
+            'success': False,
+            'error': 'GET request required'
+        }, status=405)
+    
     videos = VideoListing.objects.all().order_by('-created_at')
     
-    context = {
-        'videos': videos,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/video_list.html', context)
+    videos_data = []
+    for video in videos:
+        videos_data.append({
+            'id': video.id,
+            'title': video.title,
+            'caption': video.caption,
+            'video_url': video.video_file.url if video.video_file else None,
+            'creator': {
+                'id': video.creator.id,
+                'name': video.creator.get_full_name() or video.creator.username,
+            },
+            'views': video.views,
+            'likes_count': video.likes.count(),
+            'hashtags': video.hashtags,
+            'created_at': video.created_at.isoformat(),
+        })
+    
+    return JsonResponse({
+        'success': True,
+        'count': len(videos_data),
+        'videos': videos_data
+    })
 
 
-@login_required
+@csrf_exempt
 def video_detail(request, video_id):
-    """Display a single video"""
+    """
+    Get a single video - API endpoint
+    GET /marketplace/videos/{id}/
+    """
+    if request.method != 'GET':
+        return JsonResponse({
+            'success': False,
+            'error': 'GET request required'
+        }, status=405)
+    
     video = get_object_or_404(VideoListing, id=video_id)
     
     # Increment view count
@@ -290,81 +504,135 @@ def video_detail(request, video_id):
     video.save()
     
     # Get comments
-    comments = video.comments.all().order_by('-created_at')
+    comments = video.comments.all().order_by('-created_at')[:10]
+    comments_data = []
+    for comment in comments:
+        comments_data.append({
+            'id': comment.id,
+            'user': {
+                'id': comment.user.id,
+                'name': comment.user.get_full_name() or comment.user.username,
+            },
+            'content': comment.content,
+            'created_at': comment.created_at.isoformat(),
+        })
     
-    context = {
-        'video': video,
-        'comments': comments,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/video_detail.html', context)
+    return JsonResponse({
+        'success': True,
+        'video': {
+            'id': video.id,
+            'title': video.title,
+            'caption': video.caption,
+            'video_url': video.video_file.url if video.video_file else None,
+            'creator': {
+                'id': video.creator.id,
+                'name': video.creator.get_full_name() or video.creator.username,
+            },
+            'views': video.views,
+            'likes_count': video.likes.count(),
+            'hashtags': video.hashtags,
+            'created_at': video.created_at.isoformat(),
+            'comments': comments_data,
+        }
+    })
 
 
+@csrf_exempt
 @login_required
 def video_create(request):
-    """Create a new video"""
+    """
+    Create a new video - API endpoint
+    POST /marketplace/videos/create/
+    """
     if request.user.current_mode == 'Buyer':
-        messages.error(request, 'Buyers cannot create videos. Switch to Seller or Hybrid mode.')
-        return redirect('core:dashboard')
+        return JsonResponse({
+            'success': False,
+            'error': 'Buyers cannot create videos. Switch to Seller or Hybrid mode.'
+        }, status=403)
     
-    if request.method == 'POST':
-        title = request.POST.get('title')
-        caption = request.POST.get('caption')
-        video_file = request.FILES.get('video_file')
-        hashtags = request.POST.get('hashtags', '')
-        
-        # Validate
-        if not title or not video_file:
-            messages.error(request, 'Title and video file are required')
-            return render(request, 'marketplace/video_create.html')
-        
-        # Content safety check
-        if not is_content_safe(caption):
-            messages.error(request, 'Content contains prohibited terms')
-            return render(request, 'marketplace/video_create.html')
-        
-        # Get user coordinates
-        try:
-            from user_profiles.models import Profile
-            profile, _ = Profile.objects.get_or_create(user=request.user)
-            x = profile.default_latitude
-            y = profile.default_longitude
-        except:
-            x = 6.5244
-            y = 3.3792
-        
-        # Create video
-        video = VideoListing.objects.create(
-            creator=request.user,
-            title=title,
-            caption=caption,
-            video_file=video_file,
-            x=x,
-            y=y,
-        )
-        
-        # Add hashtags
-        if hashtags:
+    if request.method != 'POST':
+        return JsonResponse({
+            'success': False,
+            'error': 'POST request required'
+        }, status=405)
+    
+    # Parse JSON data
+    try:
+        if request.content_type and 'application/json' in request.content_type:
+            data = json.loads(request.body)
+        else:
+            data = request.POST
+    except:
+        return JsonResponse({
+            'success': False,
+            'error': 'Invalid JSON data'
+        }, status=400)
+    
+    title = data.get('title', '').strip()
+    caption = data.get('caption', '').strip()
+    hashtags = data.get('hashtags', '')
+    video_url = data.get('video_url', '')
+    
+    if not title:
+        return JsonResponse({'success': False, 'error': 'Title is required'}, status=400)
+    
+    # Get user coordinates
+    try:
+        from user_profiles.models import Profile
+        profile, _ = Profile.objects.get_or_create(user=request.user)
+        x = profile.default_latitude
+        y = profile.default_longitude
+    except:
+        x = 6.5244
+        y = 3.3792
+    
+    # Create video
+    video = VideoListing.objects.create(
+        creator=request.user,
+        title=title,
+        caption=caption,
+        x=x,
+        y=y,
+    )
+    
+    if hashtags:
+        if isinstance(hashtags, str):
             video.hashtags = parse_and_clean_hashtags(hashtags)
-            video.save()
-        
-        emit_notification(
-            request.user,
-            f'Your video "{title}" has been uploaded to FYP!',
-            'SYSTEM'
-        )
-        
-        messages.success(request, 'Video uploaded successfully!')
-        return redirect('marketplace:video_detail', video_id=video.id)
+        else:
+            video.hashtags = hashtags
+        video.save()
     
-    return render(request, 'marketplace/video_create.html')
+    emit_notification(
+        request.user,
+        f'Your video "{title}" has been uploaded!',
+        'SYSTEM'
+    )
+    
+    return JsonResponse({
+        'success': True,
+        'message': 'Video created successfully!',
+        'data': {
+            'id': video.id,
+            'title': video.title,
+        }
+    })
 
 
+@csrf_exempt
 @login_required
 def toggle_video_like(request, video_id):
-    """Toggle like on a video"""
+    """
+    Toggle like on a video - API endpoint
+    POST /marketplace/videos/{id}/like/
+    """
     video = get_object_or_404(VideoListing, id=video_id)
     user = request.user
+    
+    if request.method != 'POST':
+        return JsonResponse({
+            'success': False,
+            'error': 'POST request required'
+        }, status=405)
     
     if user in video.likes.all():
         video.likes.remove(user)
@@ -373,7 +641,6 @@ def toggle_video_like(request, video_id):
         video.likes.add(user)
         liked = True
         
-        # Send notification to creator
         if video.creator != user:
             emit_notification(
                 video.creator,
@@ -382,286 +649,71 @@ def toggle_video_like(request, video_id):
                 source_user=user
             )
     
-    if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
-        return JsonResponse({
-            'liked': liked,
-            'likes_count': video.likes.count()
-        })
-    
-    return redirect('marketplace:video_detail', video_id=video.id)
+    return JsonResponse({
+        'success': True,
+        'liked': liked,
+        'likes_count': video.likes.count()
+    })
 
 
-# ============================================================================
-# COMMENT VIEWS
-# ============================================================================
-
-@login_required
-def add_comment(request, listing_id):
-    """Add a comment to a listing"""
-    listing = get_object_or_404(Listing, id=listing_id)
-    
-    if request.method == 'POST':
-        content = request.POST.get('content')
-        
-        if not content:
-            messages.error(request, 'Comment cannot be empty')
-            return redirect('marketplace:listing_detail', listing_id=listing.id)
-        
-        # Content safety check
-        if not is_content_safe(content):
-            messages.error(request, 'Comment contains prohibited terms')
-            return redirect('marketplace:listing_detail', listing_id=listing.id)
-        
-        # Create comment
-        comment = Comment.objects.create(
-            user=request.user,
-            content=content,
-            listing=listing
-        )
-        
-        # Send notification to seller
-        if listing.seller != request.user:
-            emit_notification(
-                listing.seller,
-                f'{request.user.get_full_name() or request.user.username} commented on your listing: "{content[:50]}..."',
-                'COMMENT',
-                source_user=request.user,
-                listing=listing
-            )
-        
-        messages.success(request, 'Comment added successfully!')
-    
-    return redirect('marketplace:listing_detail', listing_id=listing.id)
-
-
+@csrf_exempt
 @login_required
 def add_video_comment(request, video_id):
-    """Add a comment to a video"""
+    """
+    Add a comment to a video - API endpoint
+    POST /marketplace/videos/{id}/comment/
+    """
     video = get_object_or_404(VideoListing, id=video_id)
     
-    if request.method == 'POST':
-        content = request.POST.get('content')
-        
-        if not content:
-            messages.error(request, 'Comment cannot be empty')
-            return redirect('marketplace:video_detail', video_id=video.id)
-        
-        # Content safety check
-        if not is_content_safe(content):
-            messages.error(request, 'Comment contains prohibited terms')
-            return redirect('marketplace:video_detail', video_id=video.id)
-        
-        # Create comment
-        comment = Comment.objects.create(
-            user=request.user,
-            content=content,
-            video=video
-        )
-        
-        # Send notification to creator
-        if video.creator != request.user:
-            emit_notification(
-                video.creator,
-                f'{request.user.get_full_name() or request.user.username} commented on your video: "{content[:50]}..."',
-                'COMMENT',
-                source_user=request.user
-            )
-        
-        messages.success(request, 'Comment added successfully!')
+    if request.method != 'POST':
+        return JsonResponse({
+            'success': False,
+            'error': 'POST request required'
+        }, status=405)
     
-    return redirect('marketplace:video_detail', video_id=video.id)
-
-
-@login_required
-def edit_comment(request, comment_id):
-    """Edit a comment"""
-    comment = get_object_or_404(Comment, id=comment_id)
-    
-    # Check ownership
-    if comment.user != request.user:
-        messages.error(request, 'You do not have permission to edit this comment.')
-        return redirect('marketplace:listing_detail', listing_id=comment.listing.id if comment.listing else None)
-    
-    if request.method == 'POST':
-        content = request.POST.get('content')
-        
-        if not content:
-            messages.error(request, 'Comment cannot be empty')
-            return render(request, 'marketplace/comment_edit.html', {'comment': comment})
-        
-        # Content safety check
-        if not is_content_safe(content):
-            messages.error(request, 'Comment contains prohibited terms')
-            return render(request, 'marketplace/comment_edit.html', {'comment': comment})
-        
-        comment.content = content
-        comment.save()
-        
-        messages.success(request, 'Comment updated successfully!')
-        
-        if comment.listing:
-            return redirect('marketplace:listing_detail', listing_id=comment.listing.id)
+    # Parse JSON data
+    try:
+        if request.content_type and 'application/json' in request.content_type:
+            data = json.loads(request.body)
         else:
-            return redirect('marketplace:video_detail', video_id=comment.video.id)
+            data = request.POST
+    except:
+        return JsonResponse({
+            'success': False,
+            'error': 'Invalid JSON data'
+        }, status=400)
     
-    context = {
-        'comment': comment,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/comment_edit.html', context)
-
-
-@login_required
-def delete_comment(request, comment_id):
-    """Delete a comment"""
-    comment = get_object_or_404(Comment, id=comment_id)
+    content = data.get('content', '').strip()
     
-    # Check ownership (comment author or post owner)
-    is_author = comment.user == request.user
-    is_post_owner = False
+    if not content:
+        return JsonResponse({'success': False, 'error': 'Comment is required'}, status=400)
     
-    if comment.listing:
-        is_post_owner = comment.listing.seller == request.user
-        redirect_url = 'marketplace:listing_detail'
-        redirect_id = comment.listing.id
-    else:
-        is_post_owner = comment.video.creator == request.user
-        redirect_url = 'marketplace:video_detail'
-        redirect_id = comment.video.id
+    if not is_content_safe(content):
+        return JsonResponse({
+            'success': False,
+            'error': 'Content contains prohibited terms'
+        }, status=400)
     
-    if not is_author and not is_post_owner:
-        messages.error(request, 'You do not have permission to delete this comment.')
-        return redirect(redirect_url, **{f'{redirect_url.split(":")[1]}_id': redirect_id})
-    
-    if request.method == 'POST':
-        comment.delete()
-        messages.success(request, 'Comment deleted successfully!')
-    
-    return redirect(redirect_url, **{f'{redirect_url.split(":")[1]}_id': redirect_id})
-
-
-@login_required
-def report_comment(request, comment_id):
-    """Report a comment"""
-    comment = get_object_or_404(Comment, id=comment_id)
-    
-    if request.method == 'POST':
-        reason = request.POST.get('reason')
-        
-        if not reason:
-            messages.error(request, 'Please provide a reason for reporting')
-            return render(request, 'marketplace/comment_report.html', {'comment': comment})
-        
-        # Create report (you may want to add a Report model)
-        from social.models import Report
-        Report.objects.create(
-            reporter=request.user,
-            target=comment.user,
-            reason=f"Comment reported: {reason}",
-            ticket_id=f"REP-{random.randint(100000, 999999)}"
-        )
-        
-        messages.success(request, 'Comment reported successfully! SecOps team notified.')
-        
-        if comment.listing:
-            return redirect('marketplace:listing_detail', listing_id=comment.listing.id)
-        else:
-            return redirect('marketplace:video_detail', video_id=comment.video.id)
-    
-    context = {
-        'comment': comment,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/comment_report.html', context)
-
-
-# ============================================================================
-# FYP COMMENT SECTION
-# ============================================================================
-
-@login_required
-def fyp_comment_section(request, video_id):
-    """FYP comment section for video feed"""
-    video = get_object_or_404(VideoListing, id=video_id)
-    comments = video.comments.all().order_by('-created_at')
-    
-    if request.method == 'POST':
-        content = request.POST.get('content')
-        
-        if content and is_content_safe(content):
-            Comment.objects.create(
-                user=request.user,
-                content=content,
-                video=video
-            )
-            
-            if video.creator != request.user:
-                emit_notification(
-                    video.creator,
-                    f'{request.user.get_full_name() or request.user.username} commented on your video',
-                    'COMMENT',
-                    source_user=request.user
-                )
-            
-            messages.success(request, 'Comment added!')
-        else:
-            messages.error(request, 'Invalid comment content')
-        
-        return redirect('marketplace:fyp_comment', video_id=video.id)
-    
-    context = {
-        'video': video,
-        'comments': comments,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/fyp_comment.html', context)
-
-
-# ============================================================================
-# SEARCH VIEWS
-# ============================================================================
-
-@login_required
-def search_listings(request):
-    """Search listings by query"""
-    query = request.GET.get('q', '')
-    
-    if not query:
-        return render(request, 'marketplace/search.html')
-    
-    # Search listings
-    listings = Listing.objects.filter(
-        models.Q(title__icontains=query) |
-        models.Q(description__icontains=query) |
-        models.Q(hashtags__contains=[query.lower()])
+    comment = Comment.objects.create(
+        user=request.user,
+        content=content,
+        video=video
     )
     
-    # Search videos
-    videos = VideoListing.objects.filter(
-        models.Q(title__icontains=query) |
-        models.Q(caption__icontains=query) |
-        models.Q(hashtags__contains=[query.lower()])
-    )
+    if video.creator != request.user:
+        emit_notification(
+            video.creator,
+            f'{request.user.get_full_name() or request.user.username} commented on your video',
+            'COMMENT',
+            source_user=request.user
+        )
     
-    context = {
-        'query': query,
-        'listings': listings,
-        'videos': videos,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/search.html', context)
-
-
-@login_required
-def hashtag_listings(request, tag):
-    """Listings by hashtag"""
-    listings = Listing.objects.filter(hashtags__contains=[f'#{tag.lower()}'])
-    videos = VideoListing.objects.filter(hashtags__contains=[f'#{tag.lower()}'])
-    
-    context = {
-        'tag': tag,
-        'listings': listings,
-        'videos': videos,
-        'user': request.user,
-    }
-    return render(request, 'marketplace/hashtag_listings.html', context)
+    return JsonResponse({
+        'success': True,
+        'message': 'Comment added successfully!',
+        'data': {
+            'id': comment.id,
+            'content': comment.content,
+            'created_at': comment.created_at.isoformat(),
+        }
+    })

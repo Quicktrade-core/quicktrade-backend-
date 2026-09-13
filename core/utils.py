@@ -1,10 +1,11 @@
+# core/utils.py
 import re
 import hashlib
 import random
 import math
 from datetime import timedelta
 from django.utils import timezone
-from django.contrib.auth.hashers import make_password
+from django.contrib.auth.hashers import make_password, check_password as dj_check_password
 from django.db import models
 
 
@@ -33,8 +34,30 @@ __all__ = [
     'get_transaction_status',
     'emit_notification',
     'get_scrolling_mvp_ticker',
-    # ... other exports
+    'validate_password_strength',
+    'hash_password',
+    'generate_otp',
+    'generate_otp_expiry',
+    'validate_email',
+    'is_content_safe',
+    'parse_and_clean_hashtags',
+    'check_trading_hours',
+    'get_calculated_hours_to_open',
+    'verify_secure_pin',
+    'hash_pin',
+    'check_pin',
+    'check_lock_active',
+    'get_remaining_lock_time',
+    'format_lock_time',
+    'is_account_locked',
+    'update_reputation_ledger',
+    'get_penalty_key',
+    'initialize_mode_epoch_timer',
+    'run_secure_auth_challenge',
+    'ensure_secure_pin_configured',
+    'verify_face_id_biometric',
 ]
+
 
 # ============================================================================
 # AUTHENTICATION UTILITIES
@@ -43,29 +66,40 @@ __all__ = [
 def validate_password_strength(password):
     """
     Validate password strength:
-    - Less than 8 characters
-    - Must have uppercase letter
-    - Must have special symbol
+    - AT LEAST 8 characters
+    - Must have at least one uppercase letter
+    - Must have at least one lowercase letter
+    - Must have at least one digit
+    - Must have at least one special symbol
     """
     errors = []
-    
-    if len(password) >= 8:
-        errors.append("Password must be LESS than 8 characters")
-    
+
+    if not password:
+        return False, ["Password is required"]
+
+    if len(password) < 8:
+        errors.append("Password must be at least 8 characters long")
+
     if not any(char.isupper() for char in password):
         errors.append("Password must contain an UPPERCASE letter")
-    
+
+    if not any(char.islower() for char in password):
+        errors.append("Password must contain a lowercase letter")
+
+    if not any(char.isdigit() for char in password):
+        errors.append("Password must contain a number")
+
     if not any(not char.isalnum() for char in password):
         errors.append("Password must contain a special symbol")
-    
+
     if errors:
         return False, errors
-    
+
     return True, []
 
 
 def hash_password(password):
-    """Hash password using SHA256"""
+    """Hash password using SHA256 (legacy helper - prefer Django's make_password)"""
     return hashlib.sha256(password.encode()).hexdigest()
 
 
@@ -83,7 +117,44 @@ def validate_email(email):
     """Basic email validation"""
     if not email or '@' not in email:
         return False
-    return True
+    # Simple regex fallback
+    pattern = r'^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    return bool(re.match(pattern, email))
+
+
+# ============================================================================
+# PIN HASHING (never store PINs in plaintext)
+# ============================================================================
+
+def hash_pin(pin):
+    """Hash a 6-digit PIN using Django's password hasher."""
+    return make_password(str(pin))
+
+
+def check_pin(user, pin_input):
+    """Verify a PIN against the user's stored hash. Falls back to plaintext compare for legacy users."""
+    if not pin_input:
+        return False
+    stored = getattr(user, 'pin', None)
+    if not stored:
+        return False
+    # If it looks like a Django hash (starts with algo$), use check_password
+    if stored.startswith(('pbkdf2_', 'argon2', 'bcrypt', 'scrypt')):
+        return dj_check_password(str(pin_input), stored)
+    # Legacy plaintext compare (for existing users). Also upgrade them transparently.
+    if stored == str(pin_input):
+        try:
+            user.pin = hash_pin(pin_input)
+            user.save(update_fields=['pin'])
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def verify_secure_pin(user, pin_input):
+    """Verify user's transaction PIN (hashed)."""
+    return check_pin(user, pin_input)
 
 
 # ============================================================================
@@ -95,10 +166,8 @@ def emit_notification(user, message, notification_type='INFO', source_user=None,
     Unified Metaverse Signal Dispatcher.
     Creates and emits notifications to the user.
     """
-    # Import here to avoid circular imports
     from social.models import Notification
-    
-    # Create notification
+
     Notification.objects.create(
         user=user,
         type=notification_type,
@@ -107,8 +176,7 @@ def emit_notification(user, message, notification_type='INFO', source_user=None,
         listing=listing,
         deal=deal
     )
-    
-    # Also print to console for development
+
     print(f"\n[📢 {notification_type}] {message}")
 
 
@@ -119,13 +187,13 @@ def emit_notification(user, message, notification_type='INFO', source_user=None,
 def initialize_mode_epoch_timer(user):
     """Initialize reputation epoch tracking"""
     from user_profiles.models import ReputationEpoch
-    
+
     epoch, created = ReputationEpoch.objects.get_or_create(user=user)
     if created:
         epoch.starting_rating = user.trust_rating / 20 if user.trust_rating else 5.0
         epoch.starting_integrity = user.percentage_successful or 100.0
         epoch.save()
-    
+
     emit_notification(
         user,
         f"Your security epoch for [{user.current_mode} Mode] is now active. "
@@ -133,14 +201,11 @@ def initialize_mode_epoch_timer(user):
         'SYSTEM'
     )
 
-
 def get_penalty_key(user):
-    """Get penalty key based on user mode"""
     mode = user.current_mode.lower() if user.current_mode else 'buyer'
-    if mode == 'hybrid':
-        return 'hybrid_irrational'
+    if mode not in ('buyer', 'seller'):
+        mode = 'buyer'
     return f"{mode}_irrational"
-
 
 def update_reputation_ledger(buyer, seller, outcome_type):
     """Update user reputation based on outcome"""
@@ -150,13 +215,13 @@ def update_reputation_ledger(buyer, seller, outcome_type):
         'seller_irrational': {'rating': -0.05, 'integrity': -1.0},
         'hybrid_irrational': {'rating': -0.05, 'integrity': -2.0}
     }
-    
+
     impact = mapping.get(outcome_type, {'rating': 0.0, 'integrity': 0.0})
     rating_change = impact['rating']
     integrity_change = impact['integrity']
-    
+
     users_to_update = []
-    
+
     if outcome_type == 'success':
         if buyer:
             users_to_update.append(buyer)
@@ -166,19 +231,19 @@ def update_reputation_ledger(buyer, seller, outcome_type):
         offender = seller if buyer is None else buyer
         if offender:
             users_to_update.append(offender)
-    
+
     for user in users_to_update:
         if not user:
             continue
-        
+
         old_rating = user.trust_rating or 95.0
         new_rating = max(50.0, min(100.0, old_rating + rating_change * 20))
         user.trust_rating = round(new_rating, 1)
-        
+
         old_integrity = user.percentage_successful or 100.0
         new_integrity = max(0.0, min(100.0, old_integrity + integrity_change))
         user.percentage_successful = round(new_integrity, 1)
-        
+
         if rating_change < 0:
             user.strikes = (user.strikes or 0) + 1
             if user.strikes >= 2:
@@ -196,7 +261,7 @@ def update_reputation_ledger(buyer, seller, outcome_type):
                     "🚫 PERMANENT NIN LIFE BAN: 3-strike policy violated.",
                     'PENALTY'
                 )
-        
+
         user.save()
 
 
@@ -250,11 +315,6 @@ def get_calculated_hours_to_open():
 # SECURITY UTILITIES
 # ============================================================================
 
-def verify_secure_pin(user, pin_input):
-    """Verify user's transaction PIN"""
-    return pin_input == user.pin
-
-
 def check_lock_active(user, lock_key):
     """Check if a security lock is active"""
     lock_time = getattr(user, lock_key, None)
@@ -278,10 +338,10 @@ def format_lock_time(seconds):
     """Format lock time into readable format"""
     if seconds <= 0:
         return "0 minutes"
-    
+
     minutes = seconds // 60
     hours = minutes // 60
-    
+
     if hours > 0:
         return f"{hours} hour(s) and {minutes % 60} minute(s)"
     return f"{minutes} minute(s)"
@@ -294,47 +354,42 @@ def format_lock_time(seconds):
 def get_scrolling_mvp_ticker(user, radius=50.0):
     """Generate scrolling MVP ticker"""
     from marketplace.models import Listing
-    from user_profiles.models import UserProfile
-    
-    # Get user coordinates
-    profile = UserProfile.objects.filter(user=user).first()
+    from user_profiles.models import Profile
+
+    profile = Profile.objects.filter(user=user).first()
     ux = profile.default_latitude if profile else 6.5244
     uy = profile.default_longitude if profile else 3.3792
-    
-    # Get all listings
+
     listings = Listing.objects.filter(available_now=True)
-    
+
     scored_nodes = []
     for item in listings:
         ix = item.x or 6.5244
         iy = item.y or 3.3792
-        
-        # Calculate distance
-        dist = math.sqrt((ix - ux)**2 + (iy - uy)**2) * 100
-        
+
+        dist = math.sqrt((ix - ux) ** 2 + (iy - uy) ** 2) * 100
+
         if dist <= radius:
             rating = item.seller_rating or 4.0
             trust = item.seller_integrity or 90.0
-            
-            # Use seller's actual rating if available
+
             if item.seller:
-                rating = max(rating, item.seller.trust_rating / 20 or 4.0)
+                rating = max(rating, (item.seller.trust_rating or 95.0) / 20)
                 trust = max(trust, item.seller.percentage_successful or 90.0)
-            
+
             scored_nodes.append({
-                'name': item.seller_name or item.seller.username if item.seller else 'Merchant',
+                'name': item.seller.username if item.seller else 'Merchant',
                 'rating': rating,
                 'trust': trust,
                 'distance': dist,
                 'title': item.title
             })
-    
+
     ranked_nodes = sorted(scored_nodes, key=lambda k: (k['rating'], k['trust']), reverse=True)
-    
-    # Build ticker
+
     ticker_elements = []
     medals = {1: "🥇 1st MVP", 2: "🥈 2nd MVP", 3: "🥉 3rd MVP"}
-    
+
     for rank in range(1, 4):
         if rank <= len(ranked_nodes):
             node = ranked_nodes[rank - 1]
@@ -342,7 +397,7 @@ def get_scrolling_mvp_ticker(user, radius=50.0):
             ticker_elements.append(
                 f"{medal_label}: {node['name']} ({node['rating']:.2f}⭐ | {node['trust']:.1f}% Trust - {node['distance']:.1f}km)"
             )
-    
+
     if ticker_elements:
         marquee_content = "  * ".join(ticker_elements)
         return f" [PROXIMITY LIMIT: {radius}km TOP MVPs]  >>  {marquee_content}  >>  "
@@ -351,131 +406,115 @@ def get_scrolling_mvp_ticker(user, radius=50.0):
 
 
 # ============================================================================
-# FACE ID UTILITIES
+# FACE ID UTILITIES (simulated - replace with real biometrics later)
 # ============================================================================
 
-def verify_face_id_biometric(user_dict):
-    """Simulated face ID verification"""
-    from django.contrib.auth import get_user_model
-    User = get_user_model()
-    
-    print(f"\n[BIOMETRIC PORTAL] Align face with terminal scanner...")
-    
-    # Simulated Face ID Decision
-    scan_success = random.choice([True, True, True, False])  # 75% Success simulation
-    
-    if scan_success:
+def verify_face_id_biometric(user, success=None):
+    """
+    Simulated Face ID verification.
+
+    In production, this should receive a biometric token/signature from the client
+    and verify it against a trusted provider. For now we accept an optional
+    `success` bool so the caller (view) can decide, otherwise simulate.
+    """
+    if success is None:
+        success = random.choice([True, True, True, False])
+
+    if success:
+        user.face_id_failed_attempts = 0
+        user.save(update_fields=['face_id_failed_attempts'])
         print("[✓] BIOMETRIC MATCH: Identity verified successfully!")
         return True
-    else:
-        # Increment failed attempts
-        user_dict.face_id_failed_attempts = (user_dict.face_id_failed_attempts or 0) + 1
-        
-        if user_dict.face_id_failed_attempts >= 3:
-            user_dict.face_id_ban_until = timezone.now() + timedelta(minutes=5)
-            print("[🚨 MAXIMUM ATTEMPTS EXCEEDED] Face ID locked for 5 minutes.")
-        
-        user_dict.save()
-        print("[❌ EYE MATCH FAILURE] Biometrics rejected.")
-        return False
 
-
-def run_secure_auth_challenge(user_dict, operation_name="Transaction"):
-    """Consolidated authentication challenge supporting PIN or Face ID"""
-    # Ensure PIN is configured
-    ensure_secure_pin_configured(user_dict)
-    
-    # Check if user has active lockout
-    is_locked, secs_left = check_lock_active(user_dict, 'withdraw_lock_until')
-    if is_locked:
-        hrs = secs_left // 3600
-        mins = (secs_left % 3600) // 60
-        print(f"[❌ SYSTEM ACCESS BLOCKED] Security Protocol Active!")
-        print(f"Failed withdrawal lock active. Remaining: {hrs:02d}h {mins:02d}m.")
-        return False
-
-    user_dict.withdraw_failed_strikes = getattr(user_dict, 'withdraw_failed_strikes', 0)
-    
-    print(f"\n--- SECURE CHALLENGE: {operation_name.upper()} ---")
-    print("Choose verification vector:")
-    print(" [1] 6-Digit Secure Transaction PIN")
-    print(" [2] Terminal Facial ID Biometrics")
-    auth_vector = input("Select channel: ").strip()
-
-    if auth_vector == "2":
-        if verify_face_id_biometric(user_dict):
-            user_dict.withdraw_failed_strikes = 0
-            user_dict.save()
-            return True
-        else:
-            user_dict.withdraw_failed_strikes += 1
-            user_dict.save()
-
-    else:
-        user_pin = user_dict.pin or "000000"
-        pin_try = input("Enter 6-digit transaction PIN to confirm: ").strip()
-        
-        if pin_try == user_pin:
-            user_dict.withdraw_failed_strikes = 0
-            user_dict.save()
-            return True
-        else:
-            user_dict.withdraw_failed_strikes += 1
-            user_dict.save()
-            print(f"[!] INVALID PIN: Access declined. Strike: {user_dict.withdraw_failed_strikes}/3")
-
-    # Check if threshold reached
-    if user_dict.withdraw_failed_strikes >= 3:
-        lock_duration = 7200  # 2 Hours in seconds
-        user_dict.withdraw_lock_until = timezone.now() + timedelta(seconds=lock_duration)
-        user_dict.withdraw_failed_strikes = 0
-        user_dict.save()
-        
-        emit_notification(
-            user_dict,
-            f"Account locked for 2 hours due to 3 consecutive authorization failures.",
-            'ALERT'
-        )
-        
-        print("[❌ SECURITY PROTOCOL TRIGGERED]")
-        print("Profile Balance & Cart Balance locked down for 2 hours!")
-        return False
-
+    user.face_id_failed_attempts = (user.face_id_failed_attempts or 0) + 1
+    if user.face_id_failed_attempts >= 3:
+        user.face_id_ban_until = timezone.now() + timedelta(minutes=5)
+        print("[🚨 MAXIMUM ATTEMPTS EXCEEDED] Face ID locked for 5 minutes.")
+    user.save(update_fields=['face_id_failed_attempts', 'face_id_ban_until'])
+    print("[❌ EYE MATCH FAILURE] Biometrics rejected.")
     return False
 
 
-def ensure_secure_pin_configured(user_dict):
-    """Ensure user has a PIN configured"""
-    if hasattr(user_dict, 'pin') and user_dict.pin and user_dict.pin != "000000":
+# ============================================================================
+# SECURE AUTH CHALLENGE (JSON-based - no more input())
+# ============================================================================
+
+def ensure_secure_pin_configured(user):
+    """
+    Returns True if the user already has a PIN, False otherwise.
+    No longer prompts on the server. The frontend is responsible for
+    collecting and POSTing a new PIN if this returns False.
+    """
+    pin = getattr(user, 'pin', None)
+    if pin and pin not in ('000000', ''):
         return True
-    
-    print("\n[🔒 SECURITY ENROLLMENT REQUIRED] A 6-digit PIN must be configured!")
-    
-    while True:
-        new_pin = input("Create your new 6-digit transaction PIN: ").strip()
-        if not (new_pin.isdigit() and len(new_pin) == 6):
-            print("[!] Error: PIN must be exactly 6 numeric digits.")
-            continue
-            
-        confirm_pin = input("Re-enter/Confirm your 6-digit PIN: ").strip()
-        if new_pin != confirm_pin:
-            print("[!] Error: PIN mismatch!")
-            continue
-            
-        user_dict.pin = new_pin
-        user_dict.save()
-        break
-    
-    # Mandatory Face ID backup enrollment
-    verify_face_id_biometric(user_dict)
-    
-    emit_notification(
-        user_dict,
-        "Secure profile mapping: PIN and Biometrics successfully initialized.",
-        'SECURITY'
-    )
-    print("[✓] SECURITY PROTOCOL INITIALIZED!")
-    return True
+    return False
+
+
+def run_secure_auth_challenge(user, operation_name="Transaction", pin_input=None, use_face_id=False, face_id_success=None):
+    """
+    Verify a user's identity for a sensitive operation.
+
+    This is now a *pure* server-side function - no input() / print() blocking.
+    The view is responsible for collecting `pin_input` (or `use_face_id`) from
+    the request JSON and passing it in.
+
+    Returns:
+        (success: bool, message: str, lock_seconds: int)
+    """
+    # 1. Ensure a PIN exists
+    if not ensure_secure_pin_configured(user):
+        return False, "No transaction PIN configured. Please set one in Security settings.", 0
+
+    # 2. Check for active lockout
+    is_locked, lock_time = check_lock_active(user, 'withdraw_lock_until')
+    if is_locked:
+        remaining = get_remaining_lock_time(user, 'withdraw_lock_until')
+        return False, f"Account locked. Try again in {format_lock_time(remaining)}.", remaining
+
+    # 3. Face ID path
+    if use_face_id:
+        if verify_face_id_biometric(user, success=face_id_success):
+            user.withdraw_failed_strikes = 0
+            user.save(update_fields=['withdraw_failed_strikes'])
+            return True, "Face ID verified.", 0
+        user.withdraw_failed_strikes = (user.withdraw_failed_strikes or 0) + 1
+        user.save(update_fields=['withdraw_failed_strikes'])
+        return _handle_failed_strike(user)
+
+    # 4. PIN path
+    if pin_input is None:
+        return False, "PIN required.", 0
+
+    if check_pin(user, pin_input):
+        user.withdraw_failed_strikes = 0
+        user.save(update_fields=['withdraw_failed_strikes'])
+        return True, "PIN verified.", 0
+
+    user.withdraw_failed_strikes = (user.withdraw_failed_strikes or 0) + 1
+    user.save(update_fields=['withdraw_failed_strikes'])
+    return _handle_failed_strike(user)
+
+
+def _handle_failed_strike(user):
+    """Increment strike count, lock account after 3 failures."""
+    strikes = user.withdraw_failed_strikes or 0
+
+    if strikes >= 3:
+        lock_duration = 7200  # 2 hours
+        user.withdraw_lock_until = timezone.now() + timedelta(seconds=lock_duration)
+        user.withdraw_failed_strikes = 0
+        user.save(update_fields=['withdraw_lock_until', 'withdraw_failed_strikes'])
+
+        emit_notification(
+            user,
+            "Account locked for 2 hours due to 3 consecutive authorization failures.",
+            'ALERT'
+        )
+        return False, "3 consecutive failures. Account locked for 2 hours.", lock_duration
+
+    remaining = 3 - strikes
+    return False, f"Invalid credentials. {remaining} attempt(s) remaining.", 0
 
 
 # ============================================================================

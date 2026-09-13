@@ -1,3 +1,4 @@
+# core/views.py
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
@@ -16,11 +17,10 @@ from marketplace.models import Listing, VideoListing, Comment
 from transactions.models import CartItem, Deal
 from social.models import Notification
 
-# FIX: Import Profile from user_profiles.models (NOT UserProfile)
-# Since your model is named "Profile" in user_profiles/models.py
+# Profile lives in user_profiles
 from user_profiles.models import Profile
 
-# Import from core.utils - ALL FUNCTIONS AVAILABLE
+# Import from core.utils
 from core.utils import (
     emit_notification,
     get_scrolling_mvp_ticker,
@@ -46,41 +46,37 @@ from core.utils import (
     hash_password,
 )
 
-# Note: create_deal, process_payment, release_escrow, resolve_seller_keys, 
-# render_public_merchant_showcase are not defined in utils.py yet.
-# Remove them from imports or define them in utils.py
 
+# ============================================================================
+# DASHBOARD
+# ============================================================================
 
 @login_required
 def dashboard(request):
     """Main dashboard view"""
     user = request.user
     profile, created = Profile.objects.get_or_create(user=user)
-    
-    # Get user's cart items
+
+    # Cart items
     cart_items = CartItem.objects.filter(user=user)
-    
-    # Get recent unread notifications
+
+    # Recent unread notifications
     notifications = Notification.objects.filter(user=user, read=False)[:5]
-    
-    # Get nearby listings
+
+    # Nearby listings
     listings = Listing.objects.filter(available_now=True)[:20]
-    
-    # Calculate distances
+
     for listing in listings:
         dx = listing.x - profile.default_latitude
         dy = listing.y - profile.default_longitude
-        listing.calculated_distance = math.sqrt(dx**2 + dy**2) * 100
-    
-    # Get videos
+        listing.calculated_distance = math.sqrt(dx ** 2 + dy ** 2) * 100
+
     videos = VideoListing.objects.all()[:10]
-    
-    # Get current hour for night protocol
+
     current_hour = datetime.datetime.now().hour
-    
-    # Get MVP Ticker
+
     ticker = get_scrolling_mvp_ticker(user, profile.proximity_filter)
-    
+
     context = {
         'user': user,
         'profile': profile,
@@ -95,16 +91,18 @@ def dashboard(request):
     return render(request, 'core/dashboard.html', context)
 
 
+# ============================================================================
+# HOME FEED
+# ============================================================================
+
 @login_required
 def home_feed(request):
     """Home feed with proximity filtering"""
     user = request.user
     profile, created = Profile.objects.get_or_create(user=user)
-    
-    # Get proximity filter from session or profile
+
     proximity = request.session.get('proximity_filter', profile.proximity_filter)
-    
-    # Update if changed via POST
+
     if request.method == 'POST':
         new_proximity = request.POST.get('proximity')
         if new_proximity:
@@ -116,24 +114,20 @@ def home_feed(request):
                 messages.success(request, f'Proximity filter updated to {proximity}km')
             except ValueError:
                 messages.error(request, 'Invalid proximity value')
-    
-    # Get listings
+
     listings = Listing.objects.filter(available_now=True)
-    
-    # Calculate distance and filter
+
     filtered_listings = []
     for listing in listings:
         dx = listing.x - profile.default_latitude
         dy = listing.y - profile.default_longitude
-        distance = math.sqrt(dx**2 + dy**2) * 100
+        distance = math.sqrt(dx ** 2 + dy ** 2) * 100
         listing.calculated_distance = distance
-        
         if distance <= proximity:
             filtered_listings.append(listing)
-    
-    # Get videos
+
     videos = VideoListing.objects.all()[:10]
-    
+
     context = {
         'listings': filtered_listings,
         'videos': videos,
@@ -143,11 +137,19 @@ def home_feed(request):
     return render(request, 'core/home_feed.html', context)
 
 
+# ============================================================================
+# PANACHE TAB
+# ============================================================================
+
 @login_required
 def panache_tab(request):
     """Panache lifestyle tab"""
     return render(request, 'core/panache.html')
 
+
+# ============================================================================
+# UPLOAD TAB
+# ============================================================================
 
 @login_required
 def upload_tab(request):
@@ -155,15 +157,15 @@ def upload_tab(request):
     if request.user.current_mode == 'Buyer':
         messages.error(request, 'Buyers do not have access to the Upload Tab')
         return redirect('core:dashboard')
-    
+
     if request.method == 'POST':
         upload_type = request.POST.get('upload_type')
-        
+
         if upload_type == 'product':
             return handle_product_upload(request)
         elif upload_type == 'video':
             return handle_video_upload(request)
-    
+
     return render(request, 'core/upload.html')
 
 
@@ -174,24 +176,21 @@ def handle_product_upload(request):
     price = request.POST.get('price')
     image = request.FILES.get('image')
     hashtags = request.POST.get('hashtags', '')
-    
-    # Validate
+
     if not title or not price:
         messages.error(request, 'Title and price are required')
         return render(request, 'core/upload.html')
-    
+
     try:
         price = float(price)
     except ValueError:
         messages.error(request, 'Invalid price format')
         return render(request, 'core/upload.html')
-    
-    # Content safety check
+
     if not is_content_safe(description):
         messages.error(request, 'Content contains prohibited terms')
         return render(request, 'core/upload.html')
-    
-    # Create listing
+
     profile, _ = Profile.objects.get_or_create(user=request.user)
     listing = Listing.objects.create(
         seller=request.user,
@@ -202,18 +201,17 @@ def handle_product_upload(request):
         x=profile.default_latitude,
         y=profile.default_longitude,
     )
-    
-    # Add hashtags
+
     if hashtags:
         listing.hashtags = [tag.strip() for tag in hashtags.split(',') if tag.strip()]
         listing.save()
-    
+
     emit_notification(
         request.user,
         f'Your listing "{title}" has been published!',
         'SYSTEM'
     )
-    
+
     messages.success(request, 'Listing created successfully!')
     return redirect('core:home_feed')
 
@@ -224,16 +222,15 @@ def handle_video_upload(request):
     caption = request.POST.get('caption')
     video_file = request.FILES.get('video_file')
     hashtags = request.POST.get('video_hashtags', '')
-    
+
     if not title or not video_file:
         messages.error(request, 'Title and video file are required')
         return render(request, 'core/upload.html')
-    
-    # Content safety check
+
     if not is_content_safe(caption):
         messages.error(request, 'Content contains prohibited terms')
         return render(request, 'core/upload.html')
-    
+
     profile, _ = Profile.objects.get_or_create(user=request.user)
     video = VideoListing.objects.create(
         creator=request.user,
@@ -243,29 +240,33 @@ def handle_video_upload(request):
         x=profile.default_latitude,
         y=profile.default_longitude,
     )
-    
+
     if hashtags:
         video.hashtags = [tag.strip() for tag in hashtags.split(',') if tag.strip()]
         video.save()
-    
+
     emit_notification(
         request.user,
         f'Your video "{title}" has been uploaded to FYP!',
         'SYSTEM'
     )
-    
+
     messages.success(request, 'Video uploaded successfully!')
     return redirect('core:fyp')
 
+
+# ============================================================================
+# UNIFIED SEARCH
+# ============================================================================
 
 @login_required
 def unified_search(request):
     """Unified search for users, listings, and hashtags"""
     query = request.GET.get('q', '')
-    
+
     if not query:
         return render(request, 'core/search.html')
-    
+
     results = {
         'users': [],
         'listings': [],
@@ -274,8 +275,7 @@ def unified_search(request):
         'hashtag_listings': [],
         'hashtag_videos': [],
     }
-    
-    # Search users
+
     if not query.startswith('#'):
         users = User.objects.filter(
             models.Q(username__icontains=query) |
@@ -283,41 +283,42 @@ def unified_search(request):
             models.Q(last_name__icontains=query)
         )[:10]
         results['users'] = users
-    
-    # Search listings
+
     listings = Listing.objects.filter(
         models.Q(title__icontains=query) |
         models.Q(description__icontains=query)
     )[:10]
     results['listings'] = listings
-    
-    # Search videos
+
     videos = VideoListing.objects.filter(
         models.Q(title__icontains=query) |
         models.Q(caption__icontains=query)
     )[:10]
     results['videos'] = videos
-    
-    # Search hashtags
+
     if query.startswith('#'):
         hashtag = query.lower()
         results['hashtag_listings'] = Listing.objects.filter(hashtags__contains=[hashtag])
         results['hashtag_videos'] = VideoListing.objects.filter(hashtags__contains=[hashtag])
-    
+
     return render(request, 'core/search_results.html', {
         'query': query,
         'results': results,
     })
 
 
+# ============================================================================
+# MY SPATIAL GRID POSTS
+# ============================================================================
+
 @login_required
 def my_spatial_grid_posts(request):
     """View user's own listings and videos"""
     user = request.user
-    
+
     my_listings = Listing.objects.filter(seller=user)
     my_videos = VideoListing.objects.filter(creator=user)
-    
+
     context = {
         'listings': my_listings,
         'videos': my_videos,
@@ -326,11 +327,15 @@ def my_spatial_grid_posts(request):
     return render(request, 'core/my_posts.html', context)
 
 
+# ============================================================================
+# NOTIFICATIONS INBOX
+# ============================================================================
+
 @login_required
 def notifications_inbox(request):
     """View all notifications"""
     user = request.user
-    
+
     if request.method == 'POST':
         action = request.POST.get('action')
         if action == 'clear':
@@ -341,9 +346,9 @@ def notifications_inbox(request):
             Notification.objects.filter(user=user, read=False).update(read=True)
             messages.success(request, 'All notifications marked as read')
             return redirect('core:notifications')
-    
+
     notifications = Notification.objects.filter(user=user).order_by('-created_at')
-    
+
     context = {
         'notifications': notifications,
         'unread_count': notifications.filter(read=False).count(),
@@ -351,15 +356,17 @@ def notifications_inbox(request):
     return render(request, 'core/notifications.html', context)
 
 
+# ============================================================================
+# FOR YOU PAGE (FYP)
+# ============================================================================
+
 @login_required
 def for_you_page(request):
     """For You Page with video feed"""
     videos = VideoListing.objects.all().order_by('-created_at')
-    
-    # Get muted keywords from session
+
     muted_keywords = request.session.get('muted_keywords', [])
-    
-    # Filter muted content
+
     if muted_keywords:
         filtered_videos = []
         for video in videos:
@@ -371,13 +378,17 @@ def for_you_page(request):
             if not should_skip:
                 filtered_videos.append(video)
         videos = filtered_videos
-    
+
     context = {
         'videos': videos,
         'user': request.user,
     }
     return render(request, 'core/fyp.html', context)
 
+
+# ============================================================================
+# MVP TICKER (AJAX)
+# ============================================================================
 
 @login_required
 def get_mvp_ticker(request):

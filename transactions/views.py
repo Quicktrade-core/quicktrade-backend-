@@ -5,8 +5,10 @@ from django.utils import timezone
 from django.http import JsonResponse
 from decimal import Decimal
 import time
+import os
 import random
 import math
+from .models import Deal, CartItem, TransactionLog, Payment
 
 from core.models import User
 from marketplace.models import Listing, VideoListing
@@ -879,3 +881,443 @@ def judicial_report_engine(request, deal_id):
         'user': user,
     }
     return render(request, 'transactions/judicial_review.html', context)
+
+
+# ============================================================================
+# PAYMENT VIEWS (Paystack Integration)
+# ============================================================================
+
+@login_required
+def initiate_payment(request, deal_id):
+    """
+    Initiate a payment for a deal using Paystack
+    """
+    deal = get_object_or_404(Deal, id=deal_id)
+    user = request.user
+    
+    # Check if user is the buyer
+    if deal.buyer != user:
+        messages.error(request, 'You are not the buyer for this deal.')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+    
+    # Check if deal is in correct state
+    if deal.status not in ['PENDING', 'ACTIVE_NEGOTIATION']:
+        messages.error(request, f'Deal is already {deal.status}. Cannot initiate payment.')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+    
+    # Check if payment already exists
+    existing_payment = Payment.objects.filter(deal=deal, status__in=['INITIATED', 'SUCCESS']).first()
+    if existing_payment and existing_payment.status == 'SUCCESS':
+        messages.warning(request, 'Payment already completed for this deal.')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+    
+    # Calculate amount to pay (including fees)
+    from core.paystack_utils import calculate_deal_escrow_fees, initialize_paystack_payment
+    fee_data = calculate_deal_escrow_fees(deal.amount, 'buyer')
+    amount_to_pay = fee_data['amount_to_pay']
+    
+    # Generate unique reference
+    import time
+    reference = f"QT-{int(time.time())}-{random.randint(1000, 9999)}"
+    
+    # Initialize Paystack payment
+    result = initialize_paystack_payment(
+        email=user.email,
+        amount=amount_to_pay,
+        reference=reference,
+        metadata={
+            'deal_id': deal.id,
+            'user_id': user.id,
+            'type': 'escrow_payment',
+            'fee_data': {
+                'total_fee': str(fee_data.get('total_fee', 0)),
+                'buyer_fee': str(fee_data.get('buyer_fee', 0)),
+                'seller_fee': str(fee_data.get('seller_fee', 0)),
+                'fee_percentage': fee_data.get('fee_percentage', 0),
+                'tier': fee_data.get('tier', '')
+            }
+        }
+    )
+    
+    if result['success']:
+        # Create payment record
+        payment = Payment.objects.create(
+            deal=deal,
+            user=user,
+            reference=reference,
+            amount=amount_to_pay,
+            status='INITIATED',
+            buyer_fee=fee_data.get('buyer_fee', 0),
+            seller_fee=fee_data.get('seller_fee', 0),
+            fee_percentage=fee_data.get('fee_percentage', 0),
+            fee_tier=fee_data.get('tier', '')
+        )
+        
+        # Store in session for callback
+        request.session['pending_payment_reference'] = reference
+        request.session['pending_deal_id'] = deal.id
+        
+        # Log transaction
+        TransactionLog.objects.create(
+            user=user,
+            deal=deal,
+            action='PAYMENT_INITIATED',
+            amount=amount_to_pay,
+            details={'reference': reference, 'authorization_url': result['authorization_url']}
+        )
+        
+        messages.info(request, f'Redirecting to payment gateway...')
+        return redirect(result['authorization_url'])
+    else:
+        messages.error(request, f'Payment initialization failed: {result.get("error", "Unknown error")}')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+
+
+@login_required
+def verify_payment(request):
+    """
+    Verify payment after Paystack callback
+    """
+    reference = request.GET.get('reference')
+    
+    if not reference:
+        messages.error(request, 'No payment reference provided.')
+        return redirect('core:dashboard')
+    
+    # Get payment record
+    try:
+        payment = Payment.objects.get(reference=reference)
+    except Payment.DoesNotExist:
+        messages.error(request, 'Payment record not found.')
+        return redirect('core:dashboard')
+    
+    # Verify with Paystack
+    from core.paystack_utils import verify_paystack_payment
+    result = verify_paystack_payment(reference)
+    
+    if result['success'] and result['status'] == 'success':
+        # Update payment record
+        payment.mark_success(result)
+        
+        # Get deal
+        deal = payment.deal
+        
+        # Update deal status
+        deal.payment_made = True
+        deal.escrow_locked = True
+        deal.status = 'ESCROW_LOCKED'
+        deal.save()
+        
+        # Update buyer's cart balance (deduct amount)
+        user = payment.user
+        user.cart_balance -= payment.amount
+        user.save()
+        
+        # Log transaction
+        TransactionLog.objects.create(
+            user=user,
+            deal=deal,
+            action='PAYMENT_SUCCESS',
+            amount=payment.amount,
+            details={'reference': reference, 'status': 'ESCROW_LOCKED'}
+        )
+        
+        # Send receipt email to buyer
+        from core.email_utils import send_payment_receipt_email, send_deal_notification_email
+        send_payment_receipt_email(
+            email=user.email,
+            deal_id=deal.id,
+            amount=str(payment.amount),
+            reference=reference,
+            fee=str(payment.buyer_fee or 0)
+        )
+        
+        # Send deal notification to seller
+        send_deal_notification_email(
+            email=deal.seller.email,
+            deal_id=deal.id,
+            deal_amount=str(deal.amount),
+            status='PAID',
+            role='seller'
+        )
+        
+        # Notify seller (in-app)
+        emit_notification(
+            deal.seller,
+            f'Payment received for deal {deal.id}. Amount: ₦{deal.amount:,.2f}',
+            'DEAL',
+            source_user=user
+        )
+        
+        emit_notification(
+            user,
+            f'Payment successful for deal {deal.id}. Funds locked in escrow.',
+            'DEAL'
+        )
+        
+        # Clear session
+        request.session.pop('pending_payment_reference', None)
+        request.session.pop('pending_deal_id', None)
+        
+        messages.success(request, f'Payment of ₦{payment.amount:,.2f} successful! Funds locked in escrow.')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+    else:
+        # Update payment as failed
+        payment.mark_failed(result)
+        
+        TransactionLog.objects.create(
+            user=payment.user,
+            deal=payment.deal,
+            action='PAYMENT_FAILED',
+            amount=payment.amount,
+            details={'reference': reference, 'error': result.get('error', 'Unknown error')}
+        )
+        
+        messages.error(request, f'Payment verification failed: {result.get("error", "Unknown error")}')
+        return redirect('transactions:deal_detail', deal_id=payment.deal.id)
+
+
+@login_required
+def request_refund(request, deal_id):
+    """
+    Request a refund for a deal
+    """
+    deal = get_object_or_404(Deal, id=deal_id)
+    user = request.user
+    
+    # Only buyer can request refund
+    if deal.buyer != user:
+        messages.error(request, 'Only the buyer can request a refund.')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+    
+    # Check if deal is in correct state
+    if deal.status != 'ESCROW_LOCKED':
+        messages.error(request, f'Cannot refund deal with status: {deal.status}')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+    
+    # Check if payment exists
+    payment = Payment.objects.filter(deal=deal, status='SUCCESS').first()
+    if not payment:
+        messages.error(request, 'No successful payment found for this deal.')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+    
+    if request.method == 'POST':
+        reason = request.POST.get('reason')
+        
+        if not reason:
+            messages.error(request, 'Please provide a reason for the refund.')
+            return render(request, 'transactions/request_refund.html', {'deal': deal})
+        
+        # Process refund via Paystack
+        from core.paystack_utils import process_refund
+        refund_result = process_refund(payment.reference)
+        
+        if refund_result['success']:
+            # Update payment status
+            payment.mark_refunded()
+            
+            # Update deal status
+            deal.status = 'REFUNDED'
+            deal.save()
+            
+            # Refund to buyer's cart balance
+            user.cart_balance += payment.amount
+            user.save()
+            
+            # Log transaction
+            TransactionLog.objects.create(
+                user=user,
+                deal=deal,
+                action='REFUND_PROCESSED',
+                amount=payment.amount,
+                details={'reference': payment.reference, 'reason': reason}
+            )
+            
+            # Notify both parties
+            emit_notification(
+                user,
+                f'Refund of ₦{payment.amount:,.2f} processed for deal {deal.id}.',
+                'FINANCE'
+            )
+            
+            emit_notification(
+                deal.seller,
+                f'Refund processed for deal {deal.id}.',
+                'FINANCE'
+            )
+            
+            messages.success(request, f'Refund of ₦{payment.amount:,.2f} processed successfully!')
+            return redirect('transactions:deal_detail', deal_id=deal.id)
+        else:
+            messages.error(request, f'Refund failed: {refund_result.get("error", "Unknown error")}')
+    
+    context = {
+        'deal': deal,
+        'payment': payment,
+        'user': user,
+    }
+    return render(request, 'transactions/request_refund.html', context)
+
+
+@login_required
+def escrow_fee_breakdown(request, deal_id):
+    """
+    Display escrow fee breakdown for a deal
+    """
+    deal = get_object_or_404(Deal, id=deal_id)
+    user = request.user
+    
+    # Check if user is involved
+    if deal.buyer != user and deal.seller != user:
+        messages.error(request, 'You are not part of this deal.')
+        return redirect('core:dashboard')
+    
+    from core.paystack_utils import calculate_escrow_fees, format_escrow_breakdown
+    
+    fee_data = calculate_escrow_fees(deal.amount)
+    formatted_data = format_escrow_breakdown(deal.amount)
+    
+    # Get payment if exists
+    payment = Payment.objects.filter(deal=deal).first()
+    
+    context = {
+        'deal': deal,
+        'user': user,
+        'fee_data': fee_data,
+        'formatted_data': formatted_data,
+        'payment': payment,
+        'is_buyer': deal.buyer == user,
+        'is_seller': deal.seller == user,
+    }
+    return render(request, 'transactions/escrow_breakdown.html', context)
+
+
+def paystack_webhook(request):
+    """
+    Paystack webhook endpoint for payment notifications
+    """
+    import json
+    import hmac
+    import hashlib
+    from django.http import HttpResponse
+    from django.views.decorators.csrf import csrf_exempt
+    
+    @csrf_exempt
+    def webhook_handler(request):
+        if request.method != 'POST':
+            return HttpResponse('Method not allowed', status=405)
+        
+        # Verify webhook signature
+        paystack_signature = request.headers.get('x-paystack-signature')
+        
+        if not paystack_signature:
+            return HttpResponse('Missing signature', status=400)
+        
+        # Verify signature
+        secret_key = os.getenv('PAYSTACK_SECRET_KEY')
+        computed_signature = hmac.new(
+            secret_key.encode('utf-8'),
+            request.body,
+            hashlib.sha512
+        ).hexdigest()
+        
+        if not hmac.compare_digest(computed_signature, paystack_signature):
+            return HttpResponse('Invalid signature', status=400)
+        
+        # Parse webhook data
+        try:
+            data = json.loads(request.body)
+        except json.JSONDecodeError:
+            return HttpResponse('Invalid JSON', status=400)
+        
+        event = data.get('event')
+        event_data = data.get('data', {})
+        
+        if event == 'charge.success':
+            # Handle successful charge
+            reference = event_data.get('reference')
+            if reference:
+                try:
+                    payment = Payment.objects.get(reference=reference)
+                    if payment.status != 'SUCCESS':
+                        # Verify payment
+                        from core.paystack_utils import verify_paystack_payment
+                        verify_result = verify_paystack_payment(reference)
+                        
+                        if verify_result['success']:
+                            payment.mark_success(verify_result)
+                            
+                            # Update deal
+                            deal = payment.deal
+                            deal.payment_made = True
+                            deal.escrow_locked = True
+                            deal.status = 'ESCROW_LOCKED'
+                            deal.save()
+                            
+                            # Update buyer's cart balance
+                            user = payment.user
+                            user.cart_balance -= payment.amount
+                            user.save()
+                            
+                            # Log transaction
+                            TransactionLog.objects.create(
+                                user=user,
+                                deal=deal,
+                                action='PAYMENT_SUCCESS_WEBHOOK',
+                                amount=payment.amount,
+                                details={'reference': reference}
+                            )
+                            
+                            # Send notifications
+                            from core.email_utils import send_deal_notification_email
+                            send_deal_notification_email(
+                                email=deal.seller.email,
+                                deal_id=deal.id,
+                                deal_amount=str(deal.amount),
+                                status='PAID',
+                                role='seller'
+                            )
+                            
+                            emit_notification(
+                                deal.seller,
+                                f'Payment received for deal {deal.id} via webhook.',
+                                'DEAL'
+                            )
+                except Payment.DoesNotExist:
+                    pass
+        
+        elif event == 'charge.failed':
+            # Handle failed charge
+            reference = event_data.get('reference')
+            if reference:
+                try:
+                    payment = Payment.objects.get(reference=reference)
+                    if payment.status == 'INITIATED':
+                        payment.mark_failed(event_data)
+                except Payment.DoesNotExist:
+                    pass
+        
+        elif event == 'refund.processed':
+            # Handle refund
+            reference = event_data.get('reference')
+            if reference:
+                try:
+                    payment = Payment.objects.get(reference=reference)
+                    if payment.status != 'REFUNDED':
+                        payment.mark_refunded()
+                        
+                        # Update deal
+                        deal = payment.deal
+                        deal.status = 'REFUNDED'
+                        deal.save()
+                        
+                        # Refund to buyer's cart balance
+                        user = payment.user
+                        user.cart_balance += payment.amount
+                        user.save()
+                except Payment.DoesNotExist:
+                    pass
+        
+        return HttpResponse('Webhook received', status=200)
+    
+    return webhook_handler(request)

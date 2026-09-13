@@ -13,9 +13,9 @@ class User(AbstractUser):
     
     # QuickTrade specific fields
     current_mode = models.CharField(
-        max_length=10,
-        choices=[('Buyer', 'Buyer'), ('Seller', 'Seller'), ('Hybrid', 'Hybrid')],
-        default='Buyer'
+    max_length=10,
+    choices=[('Buyer', 'Buyer'), ('Seller', 'Seller')],
+    default='Buyer'
     )
     gender = models.CharField(max_length=10, blank=True, null=True)
     primary_verified = models.BooleanField(default=False)

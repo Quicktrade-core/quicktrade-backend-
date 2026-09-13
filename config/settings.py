@@ -12,7 +12,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Initialize environment variables
 env = environ.Env()
-# READ the .env file - CORRECTED LINE
 environ.Env.read_env(os.path.join(BASE_DIR, '.env'))
 
 # SECURITY WARNING: keep the secret key used in production secret!
@@ -21,7 +20,8 @@ SECRET_KEY = 'django-insecure-lw*!daq1&(b00ex6cspv_gsez3btlontsyxotw_4$mzuudl9(+
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
-ALLOWED_HOSTS = []
+# ✅ Allow all hosts for development
+ALLOWED_HOSTS = ['*']
 
 # Application definition
 INSTALLED_APPS = [
@@ -34,6 +34,7 @@ INSTALLED_APPS = [
 
     # Third party
     'rest_framework',
+    'rest_framework.authtoken',  # ✅ ADDED for Token authentication
     'corsheaders',
       
     # Custom apps
@@ -51,7 +52,7 @@ MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
-    'django.middleware.csrf.CsrfViewMiddleware',
+    # 'django.middleware.csrf.CsrfViewMiddleware',  # ✅ Commented out for API
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
@@ -92,6 +93,41 @@ DATABASES = {
     }
 }
 
+# ✅ CSRF Trusted Origins
+CSRF_TRUSTED_ORIGINS = [
+    'http://localhost:8000',
+    'http://127.0.0.1:8000',
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+]
+
+# ✅ CORS Settings
+CORS_ALLOW_ALL_ORIGINS = True
+CORS_ALLOW_CREDENTIALS = True
+
+CORS_ALLOW_METHODS = [
+    'DELETE',
+    'GET',
+    'OPTIONS',
+    'PATCH',
+    'POST',
+    'PUT',
+]
+
+CORS_ALLOW_HEADERS = [
+    'accept',
+    'accept-encoding',
+    'authorization',
+    'content-type',
+    'dnt',
+    'origin',
+    'user-agent',
+    'x-csrftoken',
+    'x-requested-with',
+]
+
 # Custom User Model
 AUTH_USER_MODEL = 'core.User'
 
@@ -120,7 +156,8 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 STATIC_URL = 'static/'
 STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
-STATICFILES_DIRS = [os.path.join(BASE_DIR, 'static')]
+# ✅ Commented out because folder doesn't exist
+# STATICFILES_DIRS = [os.path.join(BASE_DIR, 'static')]
 
 # Media files
 MEDIA_URL = 'media/'
@@ -129,40 +166,73 @@ MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 # Default primary key field type
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
+
+# ============================================================================
+# EMAIL CONFIGURATION - SMTP with Resend
+# ============================================================================
+
+# ✅ SMTP Email Backend
+EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+EMAIL_HOST = 'smtp.resend.com'
+EMAIL_PORT = 587
+EMAIL_USE_TLS = True
+EMAIL_HOST_USER = 'resend'  # ✅ FIXED: Must be 'resend' for Resend SMTP
+EMAIL_HOST_PASSWORD = os.getenv('RESEND_API_KEY')  # Your Resend API key
+DEFAULT_FROM_EMAIL = os.getenv('RESEND_FROM_EMAIL', 'onboarding@resend.dev')
+DEFAULT_FROM_NAME = os.getenv('RESEND_FROM_NAME', 'QuickTrade Metaverse')
+
+# config/settings.py
+
+# ============================================================================
+# CLOUDINARY CONFIGURATION
+# ============================================================================
+
+import cloudinary
+import cloudinary.uploader
+import cloudinary.api
+
+# Cloudinary settings
+CLOUDINARY_CLOUD_NAME = os.getenv('CLOUDINARY_CLOUD_NAME')
+CLOUDINARY_API_KEY = os.getenv('CLOUDINARY_API_KEY')
+CLOUDINARY_API_SECRET = os.getenv('CLOUDINARY_API_SECRET')
+
+cloudinary.config(
+    cloud_name=CLOUDINARY_CLOUD_NAME,
+    api_key=CLOUDINARY_API_KEY,
+    api_secret=CLOUDINARY_API_SECRET
+)
+
+# Cloudinary storage for media files
+DEFAULT_FILE_STORAGE = 'cloudinary_storage.storage.MediaCloudinaryStorage'
+
+
+# ✅ Resend Settings (for API)
+RESEND_API_KEY = os.getenv('RESEND_API_KEY')
+RESEND_FROM_EMAIL = os.getenv('RESEND_FROM_EMAIL', 'onboarding@resend.dev')
+RESEND_FROM_NAME = os.getenv('RESEND_FROM_NAME', 'QuickTrade Metaverse')
+
+# ❌ Remove or comment out these lines if they exist:
+# if not RESEND_API_KEY:
+#     EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
+
+# ... rest of settings ...
 # Login/Logout URLs
 LOGIN_URL = 'accounts:sign_in'
 LOGIN_REDIRECT_URL = 'core:dashboard'
 LOGOUT_REDIRECT_URL = 'accounts:sign_in'
 
-# CORS Settings
-CORS_ALLOW_ALL_ORIGINS = True
-CORS_ALLOW_CREDENTIALS = True
-
 import logging
 logger = logging.getLogger(__name__)
 
+# Email Settings - Resend
 
-# If no email configured, use console backend for development
-RESEND_API_KEY = os.getenv('RESEND_API_KEY')
-RESEND_FROM_EMAIL = os.getenv('RESEND_FROM_EMAIL', 'noreply@your-domain.com')
-RESEND_FROM_NAME = os.getenv('RESEND_FROM_NAME', 'QuickTrade Metaverse')
-
-# You can keep this for development fallback
-if not RESEND_API_KEY:
-    # Fallback to console backend if no Resend API key
-    EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
-    logger.warning("No RESEND_API_KEY found. Using console email backend.")
 
 # Session Settings
 SESSION_ENGINE = 'django.contrib.sessions.backends.db'
 SESSION_COOKIE_AGE = 3600
 SESSION_SAVE_EVERY_REQUEST = True
 
+# Paystack Settings
 PAYSTACK_SECRET_KEY = os.getenv('PAYSTACK_SECRET_KEY')
 PAYSTACK_PUBLIC_KEY = os.getenv('PAYSTACK_PUBLIC_KEY')
 PAYSTACK_CALLBACK_URL = os.getenv('PAYSTACK_CALLBACK_URL', 'http://localhost:8000/transactions/payment/verify/')
-
-# CSRF Exempt for Webhook
-CSRF_TRUSTED_ORIGINS = [
-    'http://localhost:8000',
-]
