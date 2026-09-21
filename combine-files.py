@@ -1,142 +1,73 @@
-# combine_backend.py
+# fetch_watch_images.py
+"""
+Fetch 20 watch images and save them to a folder on the Desktop.
+
+Usage:
+    python fetch_watch_images.py
+
+Requires:
+    pip install requests
+"""
+
 import os
-import datetime
+import sys
+import time
 from pathlib import Path
 
-def combine_backend(output_file="backend_combined.txt"):
-    """
-    Combines all backend files from specified folders into one text file.
-    Skips __pycache__ and migrations folders.
-    Shows folder and file names as headers.
-    """
-    
-    # List of folders to process
-    FOLDERS_TO_PROCESS = [
-        "accounts",
-        "config",
-        "social",
-        "marketplace",
-        "user_profiles",
-        "transactions",
-        "security",
-        "core"
-    ]
-    
-    # File extensions to include
-    EXTENSIONS = {'.py', '.txt', '.json', '.yaml', '.yml', '.md', '.ini', '.cfg', '.conf', '.toml'}
-    
-    # Folders to exclude (these will be skipped even if encountered)
-    EXCLUDE_FOLDERS = {'__pycache__', 'migrations'}
-    
-    # Files to exclude
-    EXCLUDE_FILES = {output_file, '.DS_Store', 'Thumbs.db', '__init__.py'}
-    
-    if not os.path.exists('.'):
-        print("❌ Error: Current directory does not exist!")
-        return
-    
-    total_files = 0
-    processed_folders = set()
-    
-    print("📁 Scanning backend folders...")
-    print("=" * 60)
-    
-    with open(output_file, 'w', encoding='utf-8', errors='ignore') as outfile:
-        # Write header
-        outfile.write("=" * 100 + "\n")
-        outfile.write(f"BACKEND CODE - COMBINED OUTPUT\n")
-        outfile.write(f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        outfile.write("=" * 100 + "\n\n")
-        
-        # Write list of folders being processed
-        outfile.write("📋 FOLDERS PROCESSED:\n")
-        for i, folder in enumerate(FOLDERS_TO_PROCESS, 1):
-            outfile.write(f"  {i}. {folder}\n")
-        outfile.write("\n" + "=" * 100 + "\n\n")
-        
-        for folder in FOLDERS_TO_PROCESS:
-            if not os.path.exists(folder):
-                print(f"⚠️  Warning: Folder '{folder}' not found. Skipping...")
-                outfile.write(f"⚠️  WARNING: Folder '{folder}' not found!\n\n")
-                continue
-                
-            if not os.path.isdir(folder):
-                print(f"⚠️  Warning: '{folder}' is not a directory. Skipping...")
-                continue
-                
-            print(f"\n📁 Processing folder: {folder}")
-            folder_file_count = 0
-            
-            # Walk through all directories and files
-            for root, dirs, files in os.walk(folder):
-                # Skip __pycache__ and migrations folders
-                dirs[:] = [d for d in dirs if d not in EXCLUDE_FOLDERS]
-                
-                # Also skip if current path contains these folders
-                path_parts = root.split(os.sep)
-                if any(skip in path_parts for skip in EXCLUDE_FOLDERS):
-                    continue
-                
-                for file in files:
-                    # Skip excluded files
-                    if file in EXCLUDE_FILES:
-                        continue
-                    
-                    file_ext = os.path.splitext(file)[1].lower()
-                    if file_ext not in EXTENSIONS:
-                        continue
-                    
-                    file_path = os.path.join(root, file)
-                    relative_path = os.path.relpath(file_path)
-                    
-                    try:
-                        # Get folder name
-                        folder_name = os.path.basename(root)
-                        
-                        # Write folder and file header
-                        outfile.write("=" * 100 + "\n")
-                        outfile.write(f"📂 APP: {folder}\n")
-                        outfile.write(f"📁 FOLDER: {folder_name}\n")
-                        outfile.write(f"📄 FILE: {file}\n")
-                        outfile.write(f"📌 PATH: {relative_path}\n")
-                        outfile.write(f"📝 EXTENSION: {file_ext}\n")
-                        outfile.write("=" * 100 + "\n\n")
-                        
-                        # Read and write file content
-                        try:
-                            with open(file_path, 'r', encoding='utf-8') as infile:
-                                content = infile.read()
-                                outfile.write(content)
-                        except UnicodeDecodeError:
-                            try:
-                                with open(file_path, 'r', encoding='latin-1') as infile:
-                                    content = infile.read()
-                                    outfile.write(content)
-                            except:
-                                outfile.write("⚠️ BINARY FILE - CONTENT NOT DISPLAYED\n")
-                        except Exception as e:
-                            outfile.write(f"⚠️ ERROR READING FILE: {e}\n")
-                        
-                        outfile.write("\n\n")
-                        total_files += 1
-                        folder_file_count += 1
-                        print(f"  ✅ Added: {relative_path}")
-                        
-                    except Exception as e:
-                        print(f"  ❌ Error reading {file}: {e}")
-                        outfile.write(f"⚠️ ERROR: {e}\n\n")
-            
-            processed_folders.add(folder)
-            print(f"  📊 Added {folder_file_count} files from {folder}")
-    
-    print("\n" + "=" * 60)
-    print(f"✅ COMPLETED!")
-    print(f"   📁 Processed {len(processed_folders)} folders")
-    print(f"   📄 Combined {total_files} files")
-    print(f"   💾 Output saved to: {output_file}")
-    print("=" * 60)
-    
-    return total_files
+import requests
+
+
+# -------- config --------
+FOLDER_NAME = "watch-images"
+COUNT = 20
+
+# Where to save — Desktop by default. Works on Windows, macOS, Linux.
+DESKTOP = Path.home() / "Desktop"
+OUTPUT_DIR = DESKTOP / FOLDER_NAME
+
+# Source: picsum.photos with a seed gives a real photograph, deterministic per seed.
+# Swap to another source if you want content-aware images (see notes below).
+def image_url(seed: int) -> str:
+    return f"https://picsum.photos/seed/watch{seed}/500/500"
+
+
+def main() -> int:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"Saving to: {OUTPUT_DIR}")
+
+    saved = 0
+    failed = 0
+
+    for i in range(1, COUNT + 1):
+        url = image_url(i)
+        filename = f"watch_{i:02d}.jpg"
+        filepath = OUTPUT_DIR / filename
+
+        if filepath.exists():
+            print(f"[{i:02d}/{COUNT}] skip (already exists): {filename}")
+            saved += 1
+            continue
+
+        try:
+            print(f"[{i:02d}/{COUNT}] downloading {url}")
+            r = requests.get(url, timeout=30)
+            r.raise_for_status()
+
+            # picsum.photos may redirect; save the final response content
+            with open(filepath, "wb") as f:
+                f.write(r.content)
+
+            saved += 1
+            time.sleep(0.2)  # be polite, avoid hammering the host
+
+        except requests.exceptions.RequestException as e:
+            failed += 1
+            print(f"   ! failed: {e}")
+
+    print(f"\nDone. Saved: {saved}, Failed: {failed}")
+    print(f"Location: {OUTPUT_DIR}")
+    return 0 if failed == 0 else 1
+
 
 if __name__ == "__main__":
-    combine_backend("backend_combined.txt")
+    sys.exit(main())

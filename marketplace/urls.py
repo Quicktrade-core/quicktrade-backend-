@@ -5,6 +5,9 @@ from . import views
 app_name = 'marketplace'
 
 urlpatterns = [
+    # Categories
+    path('categories/', views.category_list, name='category_list'),
+
     # Listings
     path('listings/', views.listing_list, name='listing_list'),
     path('listings/<str:listing_id>/', views.listing_detail, name='listing_detail'),
@@ -12,7 +15,7 @@ urlpatterns = [
     path('listings/<str:listing_id>/edit/', views.listing_edit, name='listing_edit'),
     path('listings/<str:listing_id>/delete/', views.listing_delete, name='listing_delete'),
     path('listings/<str:listing_id>/like/', views.toggle_like, name='toggle_like'),
-    
+
     # Videos
     path('videos/', views.video_list, name='video_list'),
     path('videos/<str:video_id>/', views.video_detail, name='video_detail'),
