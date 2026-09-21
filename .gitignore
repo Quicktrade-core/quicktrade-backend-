@@ -114,8 +114,6 @@ docs/_build/
 dmypy.json
 
 # pyenv
-.python-version
-
 # Backup files
 *.bak
 *.backup
