@@ -37,7 +37,7 @@ INSTALLED_APPS = [
     'rest_framework',
     'rest_framework.authtoken',  # ✅ ADDED for Token authentication
     'corsheaders',
-      
+    'anymail',  
     # Custom apps
     'core',
     'accounts',
@@ -111,27 +111,29 @@ DATABASES = {
 }
 
 # ✅ CSRF Trusted Origins
+# --- CSRF ---
 CSRF_TRUSTED_ORIGINS = [
     'http://localhost:8000',
     'http://127.0.0.1:8000',
     'http://localhost:5173',
     'http://127.0.0.1:5173',
-    'http://localhost:3000',
-    'http://127.0.0.1:3000',
+    'https://quicktrade-backend.onrender.com',
+    # ↓ add your frontend URL here once you know it
+    'https://your-frontend.vercel.app',
 ]
 
-# ✅ CORS Settings
-CORS_ALLOW_ALL_ORIGINS = True
+# --- CORS ---
+# Can't use ALLOW_ALL_ORIGINS + CREDENTIALS together — browsers reject it
+CORS_ALLOW_ALL_ORIGINS = False
+
+CORS_ALLOWED_ORIGINS = [
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    # ↓ add your frontend URL here once you know it
+    'https://your-frontend.vercel.app',
+]
+
 CORS_ALLOW_CREDENTIALS = True
-
-CORS_ALLOW_METHODS = [
-    'DELETE',
-    'GET',
-    'OPTIONS',
-    'PATCH',
-    'POST',
-    'PUT',
-]
 
 CORS_ALLOW_HEADERS = [
     'accept',
@@ -144,7 +146,6 @@ CORS_ALLOW_HEADERS = [
     'x-csrftoken',
     'x-requested-with',
 ]
-
 # Custom User Model
 AUTH_USER_MODEL = 'core.User'
 
@@ -189,6 +190,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # ============================================================================
 
 # ✅ SMTP Email Backend
+"""
 EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 EMAIL_HOST = 'smtp.resend.com'
 EMAIL_PORT = 587
@@ -197,7 +199,7 @@ EMAIL_HOST_USER = 'resend'  # ✅ FIXED: Must be 'resend' for Resend SMTP
 EMAIL_HOST_PASSWORD = os.getenv('RESEND_API_KEY')  # Your Resend API key
 DEFAULT_FROM_EMAIL = os.getenv('RESEND_FROM_EMAIL', 'onboarding@resend.dev')
 DEFAULT_FROM_NAME = os.getenv('RESEND_FROM_NAME', 'QuickTrade Metaverse')
-
+"""
 # config/settings.py
 
 # ============================================================================
@@ -223,11 +225,11 @@ cloudinary.config(
 DEFAULT_FILE_STORAGE = 'cloudinary_storage.storage.MediaCloudinaryStorage'
 
 
-# ✅ Resend Settings (for API)
+"""
 RESEND_API_KEY = os.getenv('RESEND_API_KEY')
 RESEND_FROM_EMAIL = os.getenv('RESEND_FROM_EMAIL', 'onboarding@resend.dev')
 RESEND_FROM_NAME = os.getenv('RESEND_FROM_NAME', 'QuickTrade Metaverse')
-
+"""
 # ❌ Remove or comment out these lines if they exist:
 # if not RESEND_API_KEY:
 #     EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
@@ -249,7 +251,31 @@ SESSION_ENGINE = 'django.contrib.sessions.backends.db'
 SESSION_COOKIE_AGE = 3600
 SESSION_SAVE_EVERY_REQUEST = True
 
+# ----------------------------------------------------------------------------
+# EMAIL — Brevo via django-anymail (HTTPS API, works on Render free tier)
+# ----------------------------------------------------------------------------
+EMAIL_BACKEND = "anymail.backends.brevo.EmailBackend"
+
+ANYMAIL = {
+    "BREVO_API_KEY": env("BREVO_API_KEY", default=""),
+}
+
+DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="victoruchime76@gmail.com")
+DEFAULT_FROM_NAME = env("DEFAULT_FROM_NAME", default="QuickTrade")
+
 # Paystack Settings
 PAYSTACK_SECRET_KEY = os.getenv('PAYSTACK_SECRET_KEY')
 PAYSTACK_PUBLIC_KEY = os.getenv('PAYSTACK_PUBLIC_KEY')
 PAYSTACK_CALLBACK_URL = os.getenv('PAYSTACK_CALLBACK_URL', 'http://localhost:8000/transactions/payment/verify/')
+
+# Gmail SMTP (development)
+# Email Configuration
+"""
+EMAIL_BACKEND = env('EMAIL_BACKEND', default='django.core.mail.backends.smtp.EmailBackend')
+EMAIL_HOST = env('EMAIL_HOST', default='smtp.gmail.com')
+EMAIL_PORT = env.int('EMAIL_PORT', default=587)
+EMAIL_USE_TLS = env.bool('EMAIL_USE_TLS', default=True)
+EMAIL_HOST_USER = env('EMAIL_HOST_USER', default='')
+EMAIL_HOST_PASSWORD = env('EMAIL_HOST_PASSWORD', default='')
+DEFAULT_FROM_EMAIL = env('DEFAULT_FROM_EMAIL', default=EMAIL_HOST_USER)
+"""

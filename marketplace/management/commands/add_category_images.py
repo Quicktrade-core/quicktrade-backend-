@@ -1,11 +1,12 @@
 # marketplace/management/commands/add_category_images.py
 """
 Attach images to existing categories that don't have one.
+Uploads to Cloudinary.
 
 Usage:
     python manage.py add_category_images
-    python manage.py add_category_images --force     (re-fetch even if one exists)
-    python manage.py add_category_images --slug watches  (one category only)
+    python manage.py add_category_images --force           (re-fetch even if exists)
+    python manage.py add_category_images --slug watches    (one category only)
 """
 
 import io
@@ -18,17 +19,16 @@ from django.core.management.base import BaseCommand
 from marketplace.models import Category
 
 
-# Slug -> keyword for the image search.
-# Add more slugs here as you add categories.
+# Slug -> keyword for the image source
 SLUG_KEYWORDS = {
-    "watches":  "watch",
+    "watches":  "wristwatch",
     "cars":     "car",
-    "shoes":    "shoes",
+    "shoes":    "sneakers",
     "bags":     "handbag",
     "phones":   "smartphone",
     "glasses":  "sunglasses",
     "cloths":   "clothing",
-    "snacks":   "snack",
+    "snacks":   "snacks",
     "other":    "product",
 }
 
@@ -46,11 +46,11 @@ def fetch_remote_image(url: str, timeout: int = 25):
         return None
 
 
-def upload_to_cloudinary(image_bytes: bytes, folder: str = "quicktrade/categories"):
+def upload_to_cloudinary(image_bytes: bytes):
     try:
         result = cloudinary.uploader.upload(
             io.BytesIO(image_bytes),
-            folder=folder,
+            folder="quicktrade/categories",
             resource_type="image",
             overwrite=False,
         )
@@ -68,7 +68,7 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--force", action="store_true",
-                            help="Re-fetch even if the category already has an image.")
+                            help="Re-fetch even if a category already has an image.")
         parser.add_argument("--slug", type=str, default=None,
                             help="Only process this category slug.")
 
@@ -93,7 +93,6 @@ class Command(BaseCommand):
         failed = 0
 
         for cat in qs:
-            # Skip if already has an image (unless --force)
             if cat.image_public_id and not force:
                 self.stdout.write(f"  {cat.name}: already has image, skipping")
                 skipped += 1
@@ -102,11 +101,11 @@ class Command(BaseCommand):
             keyword = SLUG_KEYWORDS.get(cat.slug, "product")
             # lock makes the same slug always get the same image on retries
             lock = abs(hash(cat.slug)) % 100000
-            src = f"https://loremflickr.com/400/400/{keyword}?lock={lock}"
+            src = f"https://loremflickr.com/500/500/{keyword}?lock={lock}"
 
             self.stdout.write(f"  {cat.name}: fetching {src}")
 
-            raw = fetch_remote_image(src, timeout=25)
+            raw = fetch_remote_image(src)
             if not raw:
                 self.stdout.write(self.style.WARNING(f"    ! no data for {cat.name}"))
                 failed += 1
@@ -124,9 +123,7 @@ class Command(BaseCommand):
             cat.image = result["url"]
             cat.save(update_fields=["image_public_id", "image"])
 
-            self.stdout.write(self.style.SUCCESS(
-                f"    ✓ {cat.name}: {result['url']}"
-            ))
+            self.stdout.write(self.style.SUCCESS(f"    ✓ {cat.name}: {result['url']}"))
             updated += 1
 
             time.sleep(0.25)
