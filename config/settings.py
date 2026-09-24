@@ -120,6 +120,8 @@ CSRF_TRUSTED_ORIGINS = [
     'https://quicktrade-backend.onrender.com',
     # ↓ add your frontend URL here once you know it
     'https://your-frontend.vercel.app',
+    'https://deployedfrontend.onrender.com',      # ← ADD THIS
+    'https://quicktrade-frontend-9dgp.onrender.com',  # ← and this one, whichever you're using
 ]
 
 # --- CORS ---
@@ -129,10 +131,9 @@ CORS_ALLOW_ALL_ORIGINS = False
 CORS_ALLOWED_ORIGINS = [
     'http://localhost:5173',
     'http://127.0.0.1:5173',
-    # ↓ add your frontend URL here once you know it
-    'https://your-frontend.vercel.app',
+    'https://deployedfrontend.onrender.com',      # ← ADD THIS
+    'https://quicktrade-frontend-9dgp.onrender.com',  # ← and this
 ]
-
 CORS_ALLOW_CREDENTIALS = True
 
 CORS_ALLOW_HEADERS = [
