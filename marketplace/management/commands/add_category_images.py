@@ -5,8 +5,8 @@ Uploads to Cloudinary.
 
 Usage:
     python manage.py add_category_images
-    python manage.py add_category_images --force           (re-fetch even if exists)
-    python manage.py add_category_images --slug watches    (one category only)
+    python manage.py add_category_images --force
+    python manage.py add_category_images --slug watches
 """
 
 import io
@@ -99,7 +99,6 @@ class Command(BaseCommand):
                 continue
 
             keyword = SLUG_KEYWORDS.get(cat.slug, "product")
-            # lock makes the same slug always get the same image on retries
             lock = abs(hash(cat.slug)) % 100000
             src = f"https://loremflickr.com/500/500/{keyword}?lock={lock}"
 
