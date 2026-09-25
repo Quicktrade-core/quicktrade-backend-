@@ -8,6 +8,7 @@ from django.http import JsonResponse
 from django.contrib.auth.hashers import check_password
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
+from django.conf import settings as django_settings
 import datetime
 import json
 
@@ -27,6 +28,16 @@ from core.utils import (
 )
 from core.email_utils import send_otp_email, send_welcome_email
 from rest_framework.authtoken.models import Token
+
+
+# ============================================================================
+# DEV TOGGLE
+# ============================================================================
+# Set OTP_BYPASS=True in .env (or on Render environment) to accept any
+# 6-digit code during registration. NEVER leave this on in production with
+# real users.
+# ============================================================================
+OTP_BYPASS = getattr(django_settings, 'OTP_BYPASS', False)
 
 
 # ============================================================================
@@ -107,7 +118,7 @@ def register_view(request):
         last_name=last_name,
         current_mode=current_mode,
         primary_verified=False,
-        is_active=False,  # <- block login until OTP verified
+        is_active=False,
     )
 
     if phone:
@@ -148,6 +159,8 @@ def verify_otp_view(request):
     """
     Verify OTP for registration.
     POST /accounts/verify-otp/
+
+    If OTP_BYPASS is True (env var), any 6-digit code is accepted.
     """
     if request.method != 'POST':
         return JsonResponse({'success': False, 'error': 'POST request required for OTP verification'}, status=405)
@@ -167,6 +180,60 @@ def verify_otp_view(request):
     if user.primary_verified:
         return JsonResponse({'success': False, 'error': 'User already verified'}, status=400)
 
+    # ----------------------------------------------------------------
+    # BYPASS MODE — accept any 6-digit code
+    # ----------------------------------------------------------------
+    if OTP_BYPASS:
+        if not (otp_code.isdigit() and len(otp_code) == 6):
+            return JsonResponse({
+                'success': False,
+                'error': 'Please enter a 6-digit code.'
+            }, status=400)
+
+        # Mark any pending registration OTPs as verified (cleanup)
+        OTPVerification.objects.filter(
+            user=user, purpose='REGISTRATION', verified=False
+        ).update(verified=True)
+
+        # Activate the user
+        user.primary_verified = True
+        user.is_active = True
+        user.save(update_fields=['primary_verified', 'is_active'])
+
+        # Try to send welcome email, but don't block if it fails
+        try:
+            send_welcome_email(user.email, user.first_name or user.username)
+        except Exception:
+            pass
+
+        # Log the user in
+        login(request, user)
+        request.session.save()
+
+        # Get or create token
+        token_key = None
+        try:
+            token, _ = Token.objects.get_or_create(user=user)
+            token_key = token.key
+        except Exception:
+            pass
+
+        payload = {
+            'success': True,
+            'data': {
+                'user': _user_payload(user),
+                'message': 'Email verified successfully! (dev mode)',
+            }
+        }
+        if token_key:
+            payload['data']['token'] = token_key
+
+        print(f"[OTP] ✅ DEV BYPASS accepted code '{otp_code}' for {email}")
+        return JsonResponse(payload)
+
+    # ----------------------------------------------------------------
+    # NORMAL MODE — real OTP verification
+    # ----------------------------------------------------------------
     otp = OTPVerification.objects.filter(
         user=user,
         code=otp_code,
@@ -179,7 +246,7 @@ def verify_otp_view(request):
         otp.save(update_fields=['verified'])
 
         user.primary_verified = True
-        user.is_active = True  # <- activate the account now that email is confirmed
+        user.is_active = True
         user.save(update_fields=['primary_verified', 'is_active'])
 
         send_welcome_email(user.email, user.first_name or user.username)
@@ -281,7 +348,6 @@ def sign_in_view(request):
     ip_address = request.META.get('REMOTE_ADDR')
     user_agent = request.META.get('HTTP_USER_AGENT', '')
 
-    # Find user by email or phone
     try:
         user = User.objects.get(email=identifier)
     except User.DoesNotExist:
@@ -297,7 +363,6 @@ def sign_in_view(request):
     if user.banned:
         return JsonResponse({'success': False, 'error': 'Your account has been permanently banned. Please contact support.'}, status=403)
 
-    # Block unverified accounts
     if not user.primary_verified:
         return JsonResponse({
             'success': False,
@@ -306,7 +371,6 @@ def sign_in_view(request):
             'data': {'email': user.email}
         }, status=403)
 
-    # Check lock (withdraw_lock_until)
     is_locked, lock_time = is_account_locked(user, 'withdraw_lock_until')
     if is_locked:
         remaining = get_remaining_lock_time(user, 'withdraw_lock_until')
@@ -337,7 +401,6 @@ def sign_in_view(request):
             'error': f'Invalid password. {5 - failed_attempts} attempts remaining.'
         }, status=400)
 
-    # Success
     user.last_activity = timezone.now()
     user.save(update_fields=['last_activity'])
 
@@ -390,7 +453,7 @@ def logout_view(request):
 @csrf_exempt
 def select_mode_view(request):
     """
-    Select user mode (Buyer / Seller / Hybrid).
+    Select user mode (Buyer / Seller).
     POST /accounts/select-mode/
     Accepts session OR 'Authorization: Token <key>'.
     """
@@ -448,7 +511,6 @@ def forgotten_password_gate(request):
     """
     Request a password reset OTP.
     POST /accounts/forgot-password/
-    Body: { "email": "..." }
     """
     if request.method != 'POST':
         return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
@@ -462,7 +524,6 @@ def forgotten_password_gate(request):
     try:
         user = User.objects.get(email=email)
     except User.DoesNotExist:
-        # Don't leak existence — return generic success
         return JsonResponse({'success': True, 'message': 'If that email exists, an OTP has been sent.'})
 
     if user.banned:
@@ -491,7 +552,6 @@ def reset_password_with_otp(request):
     """
     Reset password using OTP.
     POST /accounts/reset-password-otp/
-    Body: { "email", "otp", "new_password", "confirm_password" }
     """
     if request.method != 'POST':
         return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
@@ -517,6 +577,23 @@ def reset_password_with_otp(request):
     except User.DoesNotExist:
         return JsonResponse({'success': False, 'error': 'Invalid request.'}, status=400)
 
+    # Bypass for dev
+    if OTP_BYPASS:
+        if not (otp_code.isdigit() and len(otp_code) == 6):
+            return JsonResponse({'success': False, 'error': 'Please enter a 6-digit code.'}, status=400)
+
+        user.set_password(new_password)
+        user.save(update_fields=['password'])
+
+        OTPVerification.objects.filter(
+            user=user, purpose='PASSWORD_RESET', verified=False
+        ).update(verified=True)
+
+        request.session.pop('password_reset_user_id', None)
+
+        return JsonResponse({'success': True, 'message': 'Password reset successfully. Please sign in.'})
+
+    # Normal mode
     otp = OTPVerification.objects.filter(
         user=user, code=otp_code, purpose='PASSWORD_RESET', verified=False
     ).first()
@@ -541,7 +618,6 @@ def change_password_view(request):
     """
     Change password with current password verification.
     POST /accounts/change-password/
-    Body: { "current_password", "new_password", "confirm_password" }
     """
     if request.method != 'POST':
         return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
@@ -572,18 +648,13 @@ def change_password_view(request):
 
 
 # ============================================================================
-# PIN MANAGEMENT (JSON — used by frontend for money movement)
+# PIN MANAGEMENT
 # ============================================================================
 
 @login_required
 @csrf_exempt
 def set_pin_view(request):
-    """
-    Set or change the transaction PIN.
-    POST /accounts/set-pin/
-    Body: { "pin": "123456", "confirm_pin": "123456", "current_pin": "..." }
-    current_pin required if a PIN already exists
-    """
+    """POST /accounts/set-pin/"""
     if request.method != 'POST':
         return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
 
@@ -601,7 +672,6 @@ def set_pin_view(request):
     user = request.user
     existing = getattr(user, 'pin', None)
 
-    # If a real PIN already exists, require current PIN
     if existing and existing not in ('000000', ''):
         from core.utils import check_pin
         if not check_pin(user, current_pin):
@@ -618,11 +688,7 @@ def set_pin_view(request):
 @login_required
 @csrf_exempt
 def verify_pin_view(request):
-    """
-    Verify the user's transaction PIN (useful before a sensitive action).
-    POST /accounts/verify-pin/
-    Body: { "pin": "123456" }
-    """
+    """POST /accounts/verify-pin/"""
     if request.method != 'POST':
         return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
 
@@ -638,11 +704,7 @@ def verify_pin_view(request):
 
 @login_required
 def pin_status_view(request):
-    """
-    Returns whether the user has a PIN configured (so the frontend can decide
-    whether to show 'set PIN' or 'enter PIN').
-    GET /accounts/pin-status/
-    """
+    """GET /accounts/pin-status/"""
     user = request.user
     pin = getattr(user, 'pin', None)
     configured = bool(pin and pin not in ('000000', ''))

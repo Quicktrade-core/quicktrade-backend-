@@ -206,7 +206,8 @@ DEFAULT_FROM_NAME = os.getenv('RESEND_FROM_NAME', 'QuickTrade Metaverse')
 # ============================================================================
 # CLOUDINARY CONFIGURATION
 # ============================================================================
-
+# Dev-only OTP bypass. Set OTP_BYPASS=True in .env to accept any 6-digit code.
+OTP_BYPASS = env.bool('OTP_BYPASS', default=False)
 import cloudinary
 import cloudinary.uploader
 import cloudinary.api
