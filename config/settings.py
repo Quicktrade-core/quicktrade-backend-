@@ -111,29 +111,49 @@ DATABASES = {
 
 # ✅ CSRF Trusted Origins
 # --- CSRF ---
+# --- CSRF ---
 CSRF_TRUSTED_ORIGINS = [
     'http://localhost:8000',
     'http://127.0.0.1:8000',
     'http://localhost:5173',
     'http://127.0.0.1:5173',
+    'http://localhost:3000',
     'https://quicktrade-backend.onrender.com',
-    # ↓ add your frontend URL here once you know it
-    'https://deployedfrontend.vercel.app',  # ← ADD THIS
-    'https://deployedfrontend.onrender.com',      # ← ADD THIS
-    'https://quicktrade-frontend-9dgp.onrender.com',  # ← and this one, whichever you're using
+    'https://deployedfrontend.vercel.app',
+    'https://deployedfrontend.onrender.com',
+    'https://quicktrade-frontend-9dgp.onrender.com',
 ]
 
 # --- CORS ---
-# Can't use ALLOW_ALL_ORIGINS + CREDENTIALS together — browsers reject it
 CORS_ALLOW_ALL_ORIGINS = False
 
 CORS_ALLOWED_ORIGINS = [
     'http://localhost:5173',
     'http://127.0.0.1:5173',
-    'https://deployedfrontend.onrender.com',      # ← ADD THIS
-    'https://quicktrade-frontend-9dgp.onrender.com',  # ← and this
+    'http://localhost:3000',
+    'https://deployedfrontend.vercel.app',
+    'https://deployedfrontend.onrender.com',
+    'https://quicktrade-frontend-9dgp.onrender.com',
 ]
+
+# Allow all Vercel preview URLs for this project.
+# Each Vercel push gets a unique subdomain like:
+#   deployedfrontend-abc123xyz-uchimevictor797-gmailcom.vercel.app
+# This regex lets any of them through without listing each one.
+CORS_ALLOWED_ORIGIN_REGEXES = [
+    r"^https://deployedfrontend.*\.vercel\.app$",
+]
+
 CORS_ALLOW_CREDENTIALS = True
+
+CORS_ALLOW_METHODS = [
+    'DELETE',
+    'GET',
+    'OPTIONS',
+    'PATCH',
+    'POST',
+    'PUT',
+]
 
 CORS_ALLOW_HEADERS = [
     'accept',
