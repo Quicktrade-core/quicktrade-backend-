@@ -36,8 +36,7 @@ INSTALLED_APPS = [
     # Third party
     'rest_framework',
     'rest_framework.authtoken',  # ✅ ADDED for Token authentication
-    'corsheaders',
-    'anymail',  
+    'corsheaders',  
     # Custom apps
     'core',
     'accounts',
@@ -119,7 +118,7 @@ CSRF_TRUSTED_ORIGINS = [
     'http://127.0.0.1:5173',
     'https://quicktrade-backend.onrender.com',
     # ↓ add your frontend URL here once you know it
-    'https://your-frontend.vercel.app',
+    'https://deployedfrontend.vercel.app',  # ← ADD THIS
     'https://deployedfrontend.onrender.com',      # ← ADD THIS
     'https://quicktrade-frontend-9dgp.onrender.com',  # ← and this one, whichever you're using
 ]
@@ -256,15 +255,18 @@ SESSION_SAVE_EVERY_REQUEST = True
 # ----------------------------------------------------------------------------
 # EMAIL — Brevo via django-anymail (HTTPS API, works on Render free tier)
 # ----------------------------------------------------------------------------
-EMAIL_BACKEND = "anymail.backends.brevo.EmailBackend"
+# ----------------------------------------------------------------------------
+# EMAIL — Gmail SMTP
+# ----------------------------------------------------------------------------
+EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+EMAIL_HOST = env('EMAIL_HOST', default='smtp.gmail.com')
+EMAIL_PORT = env.int('EMAIL_PORT', default=587)
+EMAIL_USE_TLS = env.bool('EMAIL_USE_TLS', default=True)
+EMAIL_HOST_USER = env('EMAIL_HOST_USER', default='')
+EMAIL_HOST_PASSWORD = env('EMAIL_HOST_PASSWORD', default='')
 
-ANYMAIL = {
-    "BREVO_API_KEY": env("BREVO_API_KEY", default=""),
-}
-
-DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="victoruchime76@gmail.com")
-DEFAULT_FROM_NAME = env("DEFAULT_FROM_NAME", default="QuickTrade")
-
+DEFAULT_FROM_EMAIL = env('DEFAULT_FROM_EMAIL', default=EMAIL_HOST_USER)
+DEFAULT_FROM_NAME = env('DEFAULT_FROM_NAME', default='QuickTrade')
 # Paystack Settings
 PAYSTACK_SECRET_KEY = os.getenv('PAYSTACK_SECRET_KEY')
 PAYSTACK_PUBLIC_KEY = os.getenv('PAYSTACK_PUBLIC_KEY')
