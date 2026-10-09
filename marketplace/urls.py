@@ -16,6 +16,11 @@ urlpatterns = [
     path('listings/<str:listing_id>/delete/', views.listing_delete, name='listing_delete'),
     path('listings/<str:listing_id>/like/', views.toggle_like, name='toggle_like'),
 
+    # Ticket — scanner management + reschedule (DORMANT until seller app)
+    path('tickets/<str:listing_id>/scanners/add/', views.add_scanner, name='add_scanner'),
+    path('tickets/<str:listing_id>/scanners/remove/', views.remove_scanner, name='remove_scanner'),
+    path('tickets/<str:listing_id>/reschedule/', views.reschedule_event, name='reschedule_event'),
+
     # Videos
     path('videos/', views.video_list, name='video_list'),
     path('videos/<str:video_id>/', views.video_detail, name='video_detail'),

@@ -25,12 +25,15 @@ PAYSTACK_BANKS_URL = "https://api.paystack.co/bank"
 
 
 # ============================================================================
-# CONSTANTS (imported by core.utils)
+# CONSTANTS
 # ============================================================================
 
-WITHDRAWAL_FEE = Decimal('150.00')     # flat, pass-through to Paystack
-FEE_CAP = Decimal('250000.00')          # max total escrow fee per item
-DELIVERY_FEE = Decimal('500.00')        # flat delivery added to buyer total
+WITHDRAWAL_FEE = Decimal('150.00')
+FEE_CAP = Decimal('250000.00')
+DELIVERY_FEE = Decimal('500.00')
+
+TICKET_FEE_PERCENTAGE = Decimal('0.05')   # 5% total, split 50/50
+TICKET_FEE_SPLIT = Decimal('0.5')
 
 
 # ============================================================================
@@ -42,67 +45,37 @@ def _round2(value: Decimal) -> Decimal:
 
 
 # ============================================================================
-# TIERED ESCROW FEE
+# PRODUCT ESCROW FEE (tiered)
 # ============================================================================
 
 def calculate_escrow_fees(base_price):
-    """
-    Given a base (list) price, return the full escrow breakdown.
-    Total fee tiers, split 50/50 between buyer and seller:
-
-      < 2,000              -> flat ₦40
-      2,000 - 4,999        -> 5.0%
-      5,000 - 9,999        -> 4.0%
-      10,000 - 49,999      -> 3.0%
-      50,000 - 499,999     -> 2.0%
-      500,000 - 9,900,000  -> 1.0%
-      10,000,000+          -> 0.5%
-      Cap: ₦250,000 total fee.
-    """
+    """Tiered product fee. See earlier design docs for brackets."""
     base_price = Decimal(str(base_price))
     if base_price <= 0:
         base_price = Decimal('0.00')
 
     if base_price < Decimal('2000'):
-        total_fee = Decimal('40.00')
-        fee_percentage = 0.0
-        tier = "Under ₦2,000"
+        total_fee = Decimal('40.00'); fee_percentage = 0.0; tier = "Under ₦2,000"
     elif base_price < Decimal('5000'):
-        total_fee = base_price * Decimal('0.05')
-        fee_percentage = 5.0
-        tier = "₦2,000 – ₦4,999"
+        total_fee = base_price * Decimal('0.05'); fee_percentage = 5.0; tier = "₦2,000 – ₦4,999"
     elif base_price < Decimal('10000'):
-        total_fee = base_price * Decimal('0.04')
-        fee_percentage = 4.0
-        tier = "₦5,000 – ₦9,999"
+        total_fee = base_price * Decimal('0.04'); fee_percentage = 4.0; tier = "₦5,000 – ₦9,999"
     elif base_price < Decimal('50000'):
-        total_fee = base_price * Decimal('0.03')
-        fee_percentage = 3.0
-        tier = "₦10,000 – ₦49,999"
+        total_fee = base_price * Decimal('0.03'); fee_percentage = 3.0; tier = "₦10,000 – ₦49,999"
     elif base_price < Decimal('500000'):
-        total_fee = base_price * Decimal('0.02')
-        fee_percentage = 2.0
-        tier = "₦50,000 – ₦499,999"
+        total_fee = base_price * Decimal('0.02'); fee_percentage = 2.0; tier = "₦50,000 – ₦499,999"
     elif base_price < Decimal('10000000'):
-        total_fee = base_price * Decimal('0.01')
-        fee_percentage = 1.0
-        tier = "₦500,000 – ₦9.9M"
+        total_fee = base_price * Decimal('0.01'); fee_percentage = 1.0; tier = "₦500,000 – ₦9.9M"
     else:
-        total_fee = base_price * Decimal('0.005')
-        fee_percentage = 0.5
-        tier = "₦10,000,000+"
+        total_fee = base_price * Decimal('0.005'); fee_percentage = 0.5; tier = "₦10,000,000+"
 
     if total_fee > FEE_CAP:
         total_fee = FEE_CAP
         tier = f"{tier} (capped at ₦250,000)"
 
     total_fee = _round2(total_fee)
-    buyer_fee = _round2(total_fee / Decimal('2'))
-    seller_fee = _round2(total_fee / Decimal('2'))
-
-    delta = total_fee - (buyer_fee + seller_fee)
-    if delta != 0:
-        buyer_fee = _round2(buyer_fee + delta)
+    buyer_fee = _round2(total_fee * TICKET_FEE_SPLIT)
+    seller_fee = _round2(total_fee - buyer_fee)
 
     buyer_pays = _round2(base_price + buyer_fee)
     seller_receives = _round2(base_price - seller_fee)
@@ -154,7 +127,60 @@ def format_escrow_breakdown(base_price):
 
 
 # ============================================================================
-# PAYSTACK - PAYMENT INTEGRATION
+# TICKET FEE — flat 5%, 50/50
+# ============================================================================
+
+def calculate_ticket_fees(base_price):
+    """
+    Flat 5% platform fee on tickets, split 50/50 between buyer and seller.
+    Buyer pays 2.5% on top; seller receives 2.5% less.
+
+    Examples:
+        Regular Tier  ₦2,000  →  buyer ₦2,050, seller ₦1,950, platform ₦100
+        VIP Tier      ₦5,000  →  buyer ₦5,125, seller ₦4,875, platform ₦250
+        Table for 6   ₦10,000 →  buyer ₦10,250, seller ₦9,750, platform ₦500
+    """
+    base_price = Decimal(str(base_price))
+    if base_price <= 0:
+        base_price = Decimal('0.00')
+
+    total_fee = _round2(base_price * TICKET_FEE_PERCENTAGE)
+    buyer_fee = _round2(total_fee * TICKET_FEE_SPLIT)
+    seller_fee = _round2(total_fee - buyer_fee)
+
+    # Ensure split adds up after rounding
+    delta = total_fee - (buyer_fee + seller_fee)
+    if delta != 0:
+        buyer_fee = _round2(buyer_fee + delta)
+
+    buyer_pays = _round2(base_price + buyer_fee)
+    seller_receives = _round2(base_price - seller_fee)
+
+    return {
+        'base_price': base_price,
+        'total_fee': total_fee,
+        'buyer_fee': buyer_fee,
+        'seller_fee': seller_fee,
+        'buyer_pays': buyer_pays,
+        'seller_receives': seller_receives,
+        'fee_percentage': 5.0,
+        'tier': 'Ticket (flat 5%)',
+    }
+
+
+def calculate_fees_for_listing(listing, quantity=1):
+    """
+    Route to the correct fee calculator based on listing type.
+    Used by cart view, checkout, etc.
+    """
+    base = Decimal(str(listing.price)) * quantity
+    if getattr(listing, 'type', 'product') == 'ticket':
+        return calculate_ticket_fees(base)
+    return calculate_escrow_fees(base)
+
+
+# ============================================================================
+# PAYSTACK — PAYMENT INTEGRATION
 # ============================================================================
 
 def _paystack_headers():
@@ -166,7 +192,6 @@ def _paystack_headers():
 
 def initialize_paystack_payment(email, amount, reference=None, metadata=None):
     amount_kobo = int(float(amount) * 100)
-
     if not reference:
         import time
         reference = f"QT-{int(time.time())}-{abs(hash(email)) % 10000:04d}"
@@ -178,19 +203,13 @@ def initialize_paystack_payment(email, amount, reference=None, metadata=None):
         'callback_url': PAYSTACK_CALLBACK_URL,
         'metadata': metadata or {},
     }
-
     try:
-        response = requests.post(
-            PAYSTACK_INITIALIZE_URL, json=data,
-            headers=_paystack_headers(), timeout=30,
-        )
+        response = requests.post(PAYSTACK_INITIALIZE_URL, json=data, headers=_paystack_headers(), timeout=30)
         if response.status_code == 200:
             result = response.json()
             if result['status']:
                 return {
-                    'success': True,
-                    'data': result['data'],
-                    'reference': reference,
+                    'success': True, 'data': result['data'], 'reference': reference,
                     'authorization_url': result['data']['authorization_url'],
                     'access_code': result['data']['access_code'],
                 }
@@ -202,17 +221,13 @@ def initialize_paystack_payment(email, amount, reference=None, metadata=None):
 
 def verify_paystack_payment(reference):
     try:
-        response = requests.get(
-            f"{PAYSTACK_VERIFY_URL}{reference}",
-            headers=_paystack_headers(), timeout=30,
-        )
+        response = requests.get(f"{PAYSTACK_VERIFY_URL}{reference}", headers=_paystack_headers(), timeout=30)
         if response.status_code == 200:
             result = response.json()
             if result['status']:
                 data = result['data']
                 return {
-                    'success': True,
-                    'status': data.get('status'),
+                    'success': True, 'status': data.get('status'),
                     'amount': Decimal(str(data.get('amount', 0))) / 100,
                     'reference': data.get('reference'),
                     'customer': data.get('customer', {}),
@@ -230,19 +245,11 @@ def process_refund(transaction_reference, amount=None):
     data = {'transaction': transaction_reference}
     if amount:
         data['amount'] = int(float(amount) * 100)
-
     try:
-        response = requests.post(
-            PAYSTACK_REFUND_URL, json=data,
-            headers=_paystack_headers(), timeout=30,
-        )
+        response = requests.post(PAYSTACK_REFUND_URL, json=data, headers=_paystack_headers(), timeout=30)
         if response.status_code == 200:
             result = response.json()
-            return {
-                'success': result.get('status', False),
-                'data': result.get('data'),
-                'message': result.get('message'),
-            }
+            return {'success': result.get('status', False), 'data': result.get('data'), 'message': result.get('message')}
         return {'success': False, 'error': f"Refund failed: {response.status_code}"}
     except requests.exceptions.RequestException as e:
         return {'success': False, 'error': f"Connection error: {e}"}
@@ -253,15 +260,12 @@ def get_transaction_status(reference):
 
 
 # ============================================================================
-# PAYSTACK - BANKS + TRANSFERS
+# PAYSTACK — BANKS + TRANSFERS
 # ============================================================================
 
 def list_banks(country="nigeria"):
     try:
-        response = requests.get(
-            f"{PAYSTACK_BANKS_URL}?country={country}",
-            headers=_paystack_headers(), timeout=30,
-        )
+        response = requests.get(f"{PAYSTACK_BANKS_URL}?country={country}", headers=_paystack_headers(), timeout=30)
         if response.status_code == 200:
             result = response.json()
             if result['status']:
@@ -286,27 +290,19 @@ def resolve_bank_account(account_number, bank_code):
                 'account_number': data.get('account_number'),
                 'bank_id': data.get('bank_id'),
             }
-        return {
-            'success': False,
-            'error': result.get('message', 'Could not resolve account'),
-        }
+        return {'success': False, 'error': result.get('message', 'Could not resolve account')}
     except requests.exceptions.RequestException as e:
         return {'success': False, 'error': str(e)}
 
 
 def create_transfer_recipient(name, account_number, bank_code, currency="NGN"):
     payload = {
-        'type': 'nuban',
-        'name': name,
+        'type': 'nuban', 'name': name,
         'account_number': account_number,
-        'bank_code': bank_code,
-        'currency': currency,
+        'bank_code': bank_code, 'currency': currency,
     }
     try:
-        response = requests.post(
-            PAYSTACK_RECIPIENT_URL, json=payload,
-            headers=_paystack_headers(), timeout=30,
-        )
+        response = requests.post(PAYSTACK_RECIPIENT_URL, json=payload, headers=_paystack_headers(), timeout=30)
         result = response.json()
         if response.status_code in (200, 201) and result.get('status'):
             data = result['data']
@@ -315,10 +311,7 @@ def create_transfer_recipient(name, account_number, bank_code, currency="NGN"):
                 'recipient_code': data.get('recipient_code'),
                 'details': data.get('details', {}),
             }
-        return {
-            'success': False,
-            'error': result.get('message', 'Could not create recipient'),
-        }
+        return {'success': False, 'error': result.get('message', 'Could not create recipient')}
     except requests.exceptions.RequestException as e:
         return {'success': False, 'error': str(e)}
 
@@ -331,10 +324,7 @@ def initiate_transfer(recipient_code, amount, reason="QuickTrade withdrawal"):
         'reason': reason,
     }
     try:
-        response = requests.post(
-            PAYSTACK_TRANSFER_URL, json=payload,
-            headers=_paystack_headers(), timeout=30,
-        )
+        response = requests.post(PAYSTACK_TRANSFER_URL, json=payload, headers=_paystack_headers(), timeout=30)
         result = response.json()
         if response.status_code in (200, 201) and result.get('status'):
             data = result['data']
@@ -344,9 +334,6 @@ def initiate_transfer(recipient_code, amount, reason="QuickTrade withdrawal"):
                 'reference': data.get('reference'),
                 'status': data.get('status'),
             }
-        return {
-            'success': False,
-            'error': result.get('message', 'Transfer failed'),
-        }
+        return {'success': False, 'error': result.get('message', 'Transfer failed')}
     except requests.exceptions.RequestException as e:
         return {'success': False, 'error': str(e)}

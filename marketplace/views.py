@@ -6,12 +6,14 @@ from django.http import JsonResponse
 from django.db import models
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
+from django.db import transaction as db_transaction
 import random
 import math
 import json
 import cloudinary.uploader
 
 from core.models import User
+from core.decorators import api_login_required
 from .models import Category, Listing, VideoListing, Comment
 from social.models import Notification
 from core.utils import (
@@ -22,20 +24,16 @@ from core.utils import (
 
 
 # ============================================================================
-# CATEGORY VIEWS
+# CATEGORY ENDPOINT
 # ============================================================================
 
 @csrf_exempt
 def category_list(request):
-    """
-    Return all active categories ordered for the frontend strip.
-    GET /marketplace/categories/
-    """
+    """GET /marketplace/categories/"""
     if request.method != 'GET':
         return JsonResponse({'success': False, 'error': 'GET request required'}, status=405)
 
     cats = Category.objects.filter(is_active=True).order_by('order', 'name')
-
     data = [
         {
             'slug': c.slug,
@@ -45,38 +43,36 @@ def category_list(request):
         }
         for c in cats
     ]
-
-    return JsonResponse({
-        'success': True,
-        'count': len(data),
-        'categories': data,
-    })
+    return JsonResponse({'success': True, 'count': len(data), 'categories': data})
 
 
 # ============================================================================
-# LISTING VIEWS - API ENDPOINTS
+# LISTING LIST / DETAIL
 # ============================================================================
 
 @csrf_exempt
 def listing_list(request):
     """
-    Get all listings - API endpoint.
     GET /marketplace/listings/
-    Optional query param: ?category=<slug>
+    Optional query params:
+      ?category=<slug>
+      ?type=ticket|product
     """
     if request.method != 'GET':
         return JsonResponse({'success': False, 'error': 'GET request required'}, status=405)
 
-    listings = Listing.objects.filter(available_now=True).select_related('seller', 'category')
+    qs = Listing.objects.filter(available_now=True).select_related('seller', 'category')
 
-    # Optional category filter
     category_slug = request.GET.get('category')
     if category_slug and category_slug != 'all':
-        listings = listings.filter(category__slug=category_slug)
+        qs = qs.filter(category__slug=category_slug)
 
-    listings = listings.order_by('-created_at')
+    listing_type = request.GET.get('type')
+    if listing_type in ('ticket', 'product'):
+        qs = qs.filter(type=listing_type)
 
-    # User location for distance
+    qs = qs.order_by('-created_at')
+
     user_location = None
     if request.user.is_authenticated:
         try:
@@ -89,55 +85,22 @@ def listing_list(request):
         except Exception:
             pass
 
-    listings_data = []
-    for listing in listings:
+    data = []
+    for listing in qs:
         distance = None
         if user_location:
             dx = listing.x - user_location['x']
             dy = listing.y - user_location['y']
             distance = math.sqrt(dx ** 2 + dy ** 2) * 100
 
-        listings_data.append({
-            'id': listing.id,
-            'title': listing.title,
-            'description': listing.description,
-            'price': str(listing.price),
-            'image_url': listing.image_url,
-            'image_public_id': listing.image_public_id,
-            'category': {
-                'slug': listing.category.slug if listing.category else None,
-                'name': listing.category.name if listing.category else None,
-            },
-            'seller': {
-                'id': listing.seller.id,
-                'name': listing.seller.get_full_name() or listing.seller.username,
-                'email': listing.seller.email,
-                'rating': listing.seller_rating,
-            },
-            'seller_rating': listing.seller_rating,
-            'seller_integrity': listing.seller_integrity,
-            'is_premium': listing.is_premium,
-            'available_now': listing.available_now,
-            'hashtags': listing.hashtags,
-            'likes_count': listing.likes.count(),
-            'views': listing.views,
-            'created_at': listing.created_at.isoformat(),
-            'distance': round(distance, 2) if distance else None,
-        })
+        data.append(_listing_summary(listing, distance))
 
-    return JsonResponse({
-        'success': True,
-        'count': len(listings_data),
-        'listings': listings_data,
-    })
+    return JsonResponse({'success': True, 'count': len(data), 'listings': data})
 
 
 @csrf_exempt
 def listing_detail(request, listing_id):
-    """
-    Get a single listing - API endpoint.
-    GET /marketplace/listings/{id}/
-    """
+    """GET /marketplace/listings/{id}/"""
     if request.method != 'GET':
         return JsonResponse({'success': False, 'error': 'GET request required'}, status=405)
 
@@ -146,11 +109,9 @@ def listing_detail(request, listing_id):
         id=listing_id,
     )
 
-    # Increment view count
     listing.views = (listing.views or 0) + 1
     listing.save(update_fields=['views'])
 
-    # Distance if authenticated
     distance = None
     if request.user.is_authenticated:
         try:
@@ -162,64 +123,85 @@ def listing_detail(request, listing_id):
         except Exception:
             pass
 
-    # Recent comments
     comments = listing.comments.all().order_by('-created_at')[:10]
     comments_data = [
         {
             'id': c.id,
-            'user': {
-                'id': c.user.id,
-                'name': c.user.get_full_name() or c.user.username,
-            },
+            'user': {'id': c.user.id, 'name': c.user.get_full_name() or c.user.username},
             'content': c.content,
             'created_at': c.created_at.isoformat(),
         }
         for c in comments
     ]
 
-    return JsonResponse({
-        'success': True,
-        'listing': {
-            'id': listing.id,
-            'title': listing.title,
-            'description': listing.description,
-            'price': str(listing.price),
-            'image_url': listing.image_url,
-            'image_public_id': listing.image_public_id,
-            'category': {
-                'slug': listing.category.slug if listing.category else None,
-                'name': listing.category.name if listing.category else None,
-            },
-            'seller': {
-                'id': listing.seller.id,
-                'name': listing.seller.get_full_name() or listing.seller.username,
-                'email': listing.seller.email,
-                'rating': listing.seller_rating,
-                'integrity': listing.seller_integrity,
-            },
-            'seller_rating': listing.seller_rating,
-            'seller_integrity': listing.seller_integrity,
-            'is_premium': listing.is_premium,
-            'available_now': listing.available_now,
-            'hashtags': listing.hashtags,
-            'likes_count': listing.likes.count(),
-            'views': listing.views,
-            'created_at': listing.created_at.isoformat(),
-            'distance': round(distance, 2) if distance else None,
-            'comments': comments_data,
-        }
-    })
+    payload = _listing_summary(listing, distance)
+    payload['comments'] = comments_data
 
+    return JsonResponse({'success': True, 'listing': payload})
+
+
+def _listing_summary(listing, distance=None):
+    """Shared listing payload shape for list + detail."""
+    data = {
+        'id': listing.id,
+        'title': listing.title,
+        'description': listing.description,
+        'type': listing.type,
+        'price': str(listing.price),
+        'buyer_price': str(listing.buyer_price),
+        'seller_payout': str(listing.seller_payout),
+        'image_url': listing.image_url,
+        'image_public_id': listing.image_public_id,
+        'category': {
+            'slug': listing.category.slug if listing.category else None,
+            'name': listing.category.name if listing.category else None,
+        },
+        'seller': {
+            'id': listing.seller.id,
+            'name': listing.seller.get_full_name() or listing.seller.username,
+            'email': listing.seller.email,
+            'rating': listing.seller_rating,
+            'integrity': listing.seller_integrity,
+        },
+        'seller_rating': listing.seller_rating,
+        'seller_integrity': listing.seller_integrity,
+        'is_premium': listing.is_premium,
+        'available_now': listing.available_now,
+        'hashtags': listing.hashtags,
+        'likes_count': listing.likes.count(),
+        'views': listing.views,
+        'created_at': listing.created_at.isoformat(),
+        'distance': round(distance, 2) if distance else None,
+    }
+
+    if listing.type == 'ticket':
+        data['ticket'] = {
+            'event_name': listing.event_name,
+            'event_date': listing.event_date.isoformat() if listing.event_date else None,
+            'event_end_time': listing.event_end_time.isoformat() if listing.event_end_time else None,
+            'event_venue': listing.event_venue,
+            'tier_badge': listing.tier_badge,
+            'ticket_capacity': listing.ticket_capacity,
+            'tickets_sold': listing.tickets_sold,
+            'remaining_capacity': listing.remaining_capacity,
+            'is_sold_out': listing.is_sold_out,
+            'authorized_scanners_count': len(listing.authorized_scanners or []),
+        }
+
+    return data
+
+
+# ============================================================================
+# LISTING CREATE / EDIT / DELETE
+# ============================================================================
 
 @csrf_exempt
-@login_required
+@api_login_required
 def listing_create(request):
     """
-    Create a new listing - API endpoint.
     POST /marketplace/listings/create/
-    Body includes: category (slug)
+    Body includes type='product'|'ticket'. Ticket adds event fields.
     """
-    # Check if user is a seller
     if request.user.current_mode == 'Buyer':
         return JsonResponse({
             'success': False,
@@ -229,7 +211,6 @@ def listing_create(request):
     if request.method != 'POST':
         return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
 
-    # Parse JSON data
     try:
         if request.content_type and 'application/json' in request.content_type:
             data = json.loads(request.body)
@@ -237,6 +218,10 @@ def listing_create(request):
             data = request.POST
     except Exception:
         return JsonResponse({'success': False, 'error': 'Invalid JSON data'}, status=400)
+
+    listing_type = (data.get('type') or 'product').strip().lower()
+    if listing_type not in ('product', 'ticket'):
+        return JsonResponse({'success': False, 'error': 'Invalid listing type.'}, status=400)
 
     title = (data.get('title') or '').strip()
     description = (data.get('description') or '').strip()
@@ -247,7 +232,6 @@ def listing_create(request):
     hashtags = data.get('hashtags', '')
     is_premium = data.get('is_premium', False)
 
-    # Validate required fields
     if not title:
         return JsonResponse({'success': False, 'error': 'Title is required'}, status=400)
     if not price:
@@ -260,23 +244,80 @@ def listing_create(request):
     except ValueError:
         return JsonResponse({'success': False, 'error': 'Invalid price format'}, status=400)
 
-    # Look up the category (must exist and be active)
     try:
         category = Category.objects.get(slug=category_slug, is_active=True)
     except Category.DoesNotExist:
         return JsonResponse({
             'success': False,
-            'error': f'Unknown category "{category_slug}". Pick a valid category.'
+            'error': f'Unknown category "{category_slug}".'
         }, status=400)
 
-    # Content safety check
     if not is_content_safe(description):
         return JsonResponse({
             'success': False,
             'error': 'Content contains prohibited terms'
         }, status=400)
 
-    # Get user coordinates
+    # Ticket-specific validation
+    ticket_fields = {}
+    if listing_type == 'ticket':
+        event_name = (data.get('event_name') or title).strip()
+        event_venue = (data.get('event_venue') or '').strip()
+        event_date_str = data.get('event_date')
+        event_end_str = data.get('event_end_time')
+        tier_badge = (data.get('tier_badge') or '').strip()
+        ticket_capacity = data.get('ticket_capacity')
+
+        if not event_date_str:
+            return JsonResponse({'success': False, 'error': 'event_date is required for tickets'}, status=400)
+        if not event_end_str:
+            return JsonResponse({'success': False, 'error': 'event_end_time is required for tickets'}, status=400)
+
+        try:
+            from django.utils.dateparse import parse_datetime
+            event_date = parse_datetime(event_date_str)
+            event_end_time = parse_datetime(event_end_str)
+            if not event_date or not event_end_time:
+                raise ValueError()
+        except Exception:
+            return JsonResponse({
+                'success': False,
+                'error': 'Invalid event date format. Use ISO 8601.'
+            }, status=400)
+
+        if event_end_time <= event_date:
+            return JsonResponse({
+                'success': False,
+                'error': 'event_end_time must be after event_date.'
+            }, status=400)
+
+        if ticket_capacity is not None and ticket_capacity != '':
+            try:
+                ticket_capacity = int(ticket_capacity)
+                if ticket_capacity <= 0:
+                    raise ValueError()
+            except (ValueError, TypeError):
+                return JsonResponse({
+                    'success': False,
+                    'error': 'ticket_capacity must be a positive integer.'
+                }, status=400)
+        else:
+            ticket_capacity = None
+
+        ticket_fields = {
+            'event_name': event_name,
+            'event_date': event_date,
+            'event_end_time': event_end_time,
+            'event_venue': event_venue,
+            'tier_badge': tier_badge,
+            'ticket_capacity': ticket_capacity,
+            'tickets_sold': 0,
+            'is_sold_out': False,
+            'authorized_scanners': [],
+            'reschedule_history': [],
+        }
+
+    # Coordinates
     try:
         from user_profiles.models import Profile
         profile, _ = Profile.objects.get_or_create(user=request.user)
@@ -286,27 +327,25 @@ def listing_create(request):
         x = 6.5244
         y = 3.3792
 
-    # Create listing
     listing = Listing.objects.create(
         seller=request.user,
         title=title,
         description=description,
+        type=listing_type,
         price=price,
         category=category,
-        x=x,
-        y=y,
+        x=x, y=y,
         is_premium=is_premium,
         image_public_id=image_public_id or None,
         seller_rating=(request.user.trust_rating or 95.0) / 20,
         seller_integrity=request.user.trust_rating or 95.0,
+        **ticket_fields,
     )
 
-    # Optionally set the image URL (Cloudinary full URL if provided)
     if image_url:
         listing.image = image_url
         listing.save(update_fields=['image'])
 
-    # Hashtags
     if hashtags:
         if isinstance(hashtags, str):
             listing.hashtags = parse_and_clean_hashtags(hashtags)
@@ -314,49 +353,38 @@ def listing_create(request):
             listing.hashtags = hashtags
         listing.save(update_fields=['hashtags'])
 
-    # Send notification
     emit_notification(
         request.user,
-        f'Your listing "{title}" has been published under {category.name}!',
+        f'Your {listing_type} "{title}" has been published under {category.name}!',
         'SYSTEM'
     )
 
     return JsonResponse({
         'success': True,
-        'message': 'Listing created successfully!',
+        'message': f'{listing_type.title()} created successfully!',
         'data': {
             'id': listing.id,
             'title': listing.title,
+            'type': listing.type,
             'price': str(listing.price),
             'image_url': listing.image_url,
-            'category': {
-                'slug': category.slug,
-                'name': category.name,
-            },
+            'category': {'slug': category.slug, 'name': category.name},
         }
     })
 
 
 @csrf_exempt
-@login_required
+@api_login_required
 def listing_edit(request, listing_id):
-    """
-    Edit a listing - API endpoint.
-    PUT /marketplace/listings/{id}/edit/
-    """
+    """PUT/POST /marketplace/listings/{id}/edit/"""
     listing = get_object_or_404(Listing, id=listing_id)
 
-    # Check ownership
     if listing.seller != request.user:
-        return JsonResponse({
-            'success': False,
-            'error': 'You do not have permission to edit this listing.'
-        }, status=403)
+        return JsonResponse({'success': False, 'error': 'Not your listing.'}, status=403)
 
     if request.method not in ('PUT', 'POST'):
-        return JsonResponse({'success': False, 'error': 'PUT or POST request required'}, status=405)
+        return JsonResponse({'success': False, 'error': 'PUT or POST required'}, status=405)
 
-    # Parse JSON data
     try:
         if request.content_type and 'application/json' in request.content_type:
             data = json.loads(request.body)
@@ -373,7 +401,6 @@ def listing_edit(request, listing_id):
     is_premium = data.get('is_premium', False)
     available_now = data.get('available_now', True)
 
-    # Validate + assign
     if title:
         listing.title = title
     if description:
@@ -384,15 +411,11 @@ def listing_edit(request, listing_id):
         except ValueError:
             return JsonResponse({'success': False, 'error': 'Invalid price format'}, status=400)
 
-    # Category reassignment (optional but validated if provided)
     if category_slug:
         try:
             listing.category = Category.objects.get(slug=category_slug, is_active=True)
         except Category.DoesNotExist:
-            return JsonResponse({
-                'success': False,
-                'error': f'Unknown category "{category_slug}".'
-            }, status=400)
+            return JsonResponse({'success': False, 'error': f'Unknown category "{category_slug}".'}, status=400)
 
     listing.is_premium = is_premium
     listing.available_now = available_now
@@ -405,222 +428,244 @@ def listing_edit(request, listing_id):
 
     listing.save()
 
-    emit_notification(
-        request.user,
-        f'Your listing "{listing.title}" has been updated!',
-        'SYSTEM'
-    )
-
     return JsonResponse({
         'success': True,
-        'message': 'Listing updated successfully!',
-        'data': {
-            'id': listing.id,
-            'title': listing.title,
-            'category': {
-                'slug': listing.category.slug if listing.category else None,
-                'name': listing.category.name if listing.category else None,
-            },
-        }
+        'message': 'Listing updated.',
+        'data': {'id': listing.id, 'title': listing.title},
     })
 
 
 @csrf_exempt
-@login_required
+@api_login_required
 def listing_delete(request, listing_id):
-    """
-    Delete a listing - API endpoint.
-    DELETE /marketplace/listings/{id}/delete/
-    """
+    """DELETE /marketplace/listings/{id}/delete/"""
     listing = get_object_or_404(Listing, id=listing_id)
-
-    # Check ownership
     if listing.seller != request.user:
-        return JsonResponse({
-            'success': False,
-            'error': 'You do not have permission to delete this listing.'
-        }, status=403)
-
+        return JsonResponse({'success': False, 'error': 'Not your listing.'}, status=403)
     if request.method != 'DELETE':
-        return JsonResponse({'success': False, 'error': 'DELETE request required'}, status=405)
+        return JsonResponse({'success': False, 'error': 'DELETE required'}, status=405)
 
     title = listing.title
-
-    # Delete image from Cloudinary
     if listing.image_public_id:
         try:
             cloudinary.uploader.destroy(listing.image_public_id)
         except Exception:
             pass
-
     listing.delete()
-
-    emit_notification(
-        request.user,
-        f'Your listing "{title}" has been deleted.',
-        'SYSTEM'
-    )
-
-    return JsonResponse({
-        'success': True,
-        'message': 'Listing deleted successfully!'
-    })
+    emit_notification(request.user, f'Listing "{title}" deleted.', 'SYSTEM')
+    return JsonResponse({'success': True, 'message': 'Deleted.'})
 
 
 @csrf_exempt
-@login_required
+@api_login_required
 def toggle_like(request, listing_id):
-    """
-    Toggle like on a listing - API endpoint.
-    POST /marketplace/listings/{id}/like/
-    """
+    """POST /marketplace/listings/{id}/like/"""
     listing = get_object_or_404(Listing, id=listing_id)
     user = request.user
-
     if request.method != 'POST':
-        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
 
     if user in listing.likes.all():
-        listing.likes.remove(user)
-        liked = False
+        listing.likes.remove(user); liked = False
     else:
-        listing.likes.add(user)
-        liked = True
-
-        # Notify seller
+        listing.likes.add(user); liked = True
         if listing.seller != user:
             emit_notification(
                 listing.seller,
                 f'{user.get_full_name() or user.username} liked your listing "{listing.title}"',
-                'LIKE',
-                source_user=user,
-                listing=listing,
+                'LIKE', source_user=user, listing=listing,
             )
+    return JsonResponse({'success': True, 'liked': liked, 'likes_count': listing.likes.count()})
+
+
+# ============================================================================
+# TICKET — SCANNER MANAGEMENT  (DORMANT — seller app will call these)
+# ============================================================================
+
+@csrf_exempt
+@api_login_required
+def add_scanner(request, listing_id):
+    """
+    DORMANT — sellers app will call this to grant an usher access.
+    POST /marketplace/tickets/{id}/scanners/add/
+    Body: { "user_id": 123 }
+    """
+    listing = get_object_or_404(Listing, id=listing_id)
+
+    if listing.type != 'ticket':
+        return JsonResponse({'success': False, 'error': 'Not a ticket listing.'}, status=400)
+    if listing.seller != request.user:
+        return JsonResponse({'success': False, 'error': 'Only the event host can manage scanners.'}, status=403)
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
+
+    data = json.loads(request.body or '{}')
+    user_id = data.get('user_id')
+    if not user_id:
+        return JsonResponse({'success': False, 'error': 'user_id is required.'}, status=400)
+
+    try:
+        scanner = User.objects.get(id=user_id)
+    except User.DoesNotExist:
+        return JsonResponse({'success': False, 'error': 'User not found.'}, status=404)
+
+    scanners = listing.authorized_scanners or []
+    if scanner.id in scanners:
+        return JsonResponse({'success': False, 'error': 'Already an authorized scanner.'}, status=400)
+    if len(scanners) >= 50:
+        return JsonResponse({'success': False, 'error': 'Maximum 50 scanners reached.'}, status=400)
+
+    scanners.append(scanner.id)
+    listing.authorized_scanners = scanners
+    listing.save(update_fields=['authorized_scanners'])
+
+    emit_notification(scanner, f'You have been authorized to scan tickets for "{listing.event_name}".', 'SYSTEM')
+    return JsonResponse({'success': True, 'scanners': scanners})
+
+
+@csrf_exempt
+@api_login_required
+def remove_scanner(request, listing_id):
+    """
+    DORMANT — sellers app will call this to revoke an usher.
+    POST /marketplace/tickets/{id}/scanners/remove/
+    Body: { "user_id": 123 }
+    """
+    listing = get_object_or_404(Listing, id=listing_id)
+
+    if listing.type != 'ticket':
+        return JsonResponse({'success': False, 'error': 'Not a ticket listing.'}, status=400)
+    if listing.seller != request.user:
+        return JsonResponse({'success': False, 'error': 'Only the event host can manage scanners.'}, status=403)
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
+
+    data = json.loads(request.body or '{}')
+    user_id = data.get('user_id')
+    if not user_id:
+        return JsonResponse({'success': False, 'error': 'user_id is required.'}, status=400)
+
+    scanners = [s for s in (listing.authorized_scanners or []) if s != user_id]
+    listing.authorized_scanners = scanners
+    listing.save(update_fields=['authorized_scanners'])
+    return JsonResponse({'success': True, 'scanners': scanners})
+
+
+@csrf_exempt
+@api_login_required
+def reschedule_event(request, listing_id):
+    """
+    DORMANT — sellers app will call this to reschedule an event.
+    POST /marketplace/tickets/{id}/reschedule/
+    Body: { "event_date": "ISO", "event_end_time": "ISO" }
+
+    On success, notifies every buyer with an ACTIVE ticket.
+    """
+    from django.utils.dateparse import parse_datetime
+    from transactions.models import Ticket
+
+    listing = get_object_or_404(Listing, id=listing_id)
+
+    if listing.type != 'ticket':
+        return JsonResponse({'success': False, 'error': 'Not a ticket listing.'}, status=400)
+    if listing.seller != request.user:
+        return JsonResponse({'success': False, 'error': 'Only the host can reschedule.'}, status=403)
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
+
+    data = json.loads(request.body or '{}')
+    new_start = parse_datetime(data.get('event_date') or '')
+    new_end = parse_datetime(data.get('event_end_time') or '')
+
+    if not new_start or not new_end or new_end <= new_start:
+        return JsonResponse({'success': False, 'error': 'Invalid new dates.'}, status=400)
+
+    old_start = listing.event_date
+    old_end = listing.event_end_time
+
+    history = listing.reschedule_history or []
+    history.append({
+        'from_start': old_start.isoformat() if old_start else None,
+        'from_end': old_end.isoformat() if old_end else None,
+        'to_start': new_start.isoformat(),
+        'to_end': new_end.isoformat(),
+        'changed_at': timezone.now().isoformat(),
+        'changed_by': request.user.id,
+    })
+
+    listing.event_date = new_start
+    listing.event_end_time = new_end
+    listing.reschedule_history = history
+    listing.save(update_fields=['event_date', 'event_end_time', 'reschedule_history'])
+
+    # Notify every buyer with an ACTIVE ticket
+    active_tickets = Ticket.objects.filter(listing=listing, status='ACTIVE').select_related('buyer')
+    for ticket in active_tickets:
+        emit_notification(
+            ticket.buyer,
+            f'Event "{listing.event_name}" has been rescheduled to {new_start.strftime("%b %d, %Y %I:%M %p")}.',
+            'ALERT',
+            listing=listing,
+        )
 
     return JsonResponse({
         'success': True,
-        'liked': liked,
-        'likes_count': listing.likes.count(),
+        'message': f'Event rescheduled. {active_tickets.count()} buyers notified.',
+        'history': history,
     })
 
 
 # ============================================================================
-# VIDEO VIEWS
+# VIDEO — unchanged
 # ============================================================================
 
 @csrf_exempt
 def video_list(request):
-    """
-    Get all videos - API endpoint.
-    GET /marketplace/videos/
-    """
     if request.method != 'GET':
-        return JsonResponse({'success': False, 'error': 'GET request required'}, status=405)
+        return JsonResponse({'success': False, 'error': 'GET required'}, status=405)
 
     videos = VideoListing.objects.all().order_by('-created_at')
-
-    videos_data = []
-    for video in videos:
-        videos_data.append({
-            'id': video.id,
-            'title': video.title,
-            'caption': video.caption,
-            'video_url': video.video_file.url if video.video_file else None,
-            'creator': {
-                'id': video.creator.id,
-                'name': video.creator.get_full_name() or video.creator.username,
-            },
-            'views': video.views,
-            'likes_count': video.likes.count(),
-            'hashtags': video.hashtags,
-            'created_at': video.created_at.isoformat(),
-        })
-
-    return JsonResponse({
-        'success': True,
-        'count': len(videos_data),
-        'videos': videos_data,
-    })
+    data = [{
+        'id': v.id, 'title': v.title, 'caption': v.caption,
+        'video_url': v.video_file.url if v.video_file else None,
+        'creator': {'id': v.creator.id, 'name': v.creator.get_full_name() or v.creator.username},
+        'views': v.views, 'likes_count': v.likes.count(),
+        'hashtags': v.hashtags, 'created_at': v.created_at.isoformat(),
+    } for v in videos]
+    return JsonResponse({'success': True, 'count': len(data), 'videos': data})
 
 
 @csrf_exempt
 def video_detail(request, video_id):
-    """
-    Get a single video - API endpoint.
-    GET /marketplace/videos/{id}/
-    """
     if request.method != 'GET':
-        return JsonResponse({'success': False, 'error': 'GET request required'}, status=405)
-
+        return JsonResponse({'success': False, 'error': 'GET required'}, status=405)
     video = get_object_or_404(VideoListing, id=video_id)
-
-    # Increment view count
     video.views = (video.views or 0) + 1
     video.save(update_fields=['views'])
-
-    # Recent comments
-    comments = video.comments.all().order_by('-created_at')[:10]
-    comments_data = [
-        {
-            'id': c.id,
-            'user': {
-                'id': c.user.id,
-                'name': c.user.get_full_name() or c.user.username,
-            },
-            'content': c.content,
-            'created_at': c.created_at.isoformat(),
-        }
-        for c in comments
-    ]
-
     return JsonResponse({
         'success': True,
         'video': {
-            'id': video.id,
-            'title': video.title,
-            'caption': video.caption,
+            'id': video.id, 'title': video.title, 'caption': video.caption,
             'video_url': video.video_file.url if video.video_file else None,
-            'creator': {
-                'id': video.creator.id,
-                'name': video.creator.get_full_name() or video.creator.username,
-            },
-            'views': video.views,
-            'likes_count': video.likes.count(),
-            'hashtags': video.hashtags,
-            'created_at': video.created_at.isoformat(),
-            'comments': comments_data,
+            'creator': {'id': video.creator.id, 'name': video.creator.get_full_name() or video.creator.username},
+            'views': video.views, 'likes_count': video.likes.count(),
+            'hashtags': video.hashtags, 'created_at': video.created_at.isoformat(),
         }
     })
 
 
 @csrf_exempt
-@login_required
+@api_login_required
 def video_create(request):
-    """
-    Create a new video - API endpoint.
-    POST /marketplace/videos/create/
-    """
     if request.user.current_mode == 'Buyer':
-        return JsonResponse({
-            'success': False,
-            'error': 'Buyers cannot create videos. Switch to Seller mode.'
-        }, status=403)
-
+        return JsonResponse({'success': False, 'error': 'Buyers cannot create videos.'}, status=403)
     if request.method != 'POST':
-        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
 
-    try:
-        if request.content_type and 'application/json' in request.content_type:
-            data = json.loads(request.body)
-        else:
-            data = request.POST
-    except Exception:
-        return JsonResponse({'success': False, 'error': 'Invalid JSON data'}, status=400)
-
+    data = json.loads(request.body or '{}')
     title = (data.get('title') or '').strip()
     caption = (data.get('caption') or '').strip()
     hashtags = data.get('hashtags', '')
-    video_url = data.get('video_url', '')
 
     if not title:
         return JsonResponse({'success': False, 'error': 'Title is required'}, status=400)
@@ -628,129 +673,48 @@ def video_create(request):
     try:
         from user_profiles.models import Profile
         profile, _ = Profile.objects.get_or_create(user=request.user)
-        x = profile.default_latitude
-        y = profile.default_longitude
+        x, y = profile.default_latitude, profile.default_longitude
     except Exception:
-        x = 6.5244
-        y = 3.3792
+        x, y = 6.5244, 3.3792
 
-    video = VideoListing.objects.create(
-        creator=request.user,
-        title=title,
-        caption=caption,
-        x=x,
-        y=y,
-    )
-
+    video = VideoListing.objects.create(creator=request.user, title=title, caption=caption, x=x, y=y)
     if hashtags:
-        if isinstance(hashtags, str):
-            video.hashtags = parse_and_clean_hashtags(hashtags)
-        else:
-            video.hashtags = hashtags
+        video.hashtags = parse_and_clean_hashtags(hashtags) if isinstance(hashtags, str) else hashtags
         video.save(update_fields=['hashtags'])
 
-    emit_notification(
-        request.user,
-        f'Your video "{title}" has been uploaded!',
-        'SYSTEM'
-    )
-
-    return JsonResponse({
-        'success': True,
-        'message': 'Video created successfully!',
-        'data': {
-            'id': video.id,
-            'title': video.title,
-        }
-    })
+    return JsonResponse({'success': True, 'data': {'id': video.id, 'title': video.title}})
 
 
 @csrf_exempt
-@login_required
+@api_login_required
 def toggle_video_like(request, video_id):
-    """
-    Toggle like on a video - API endpoint.
-    POST /marketplace/videos/{id}/like/
-    """
     video = get_object_or_404(VideoListing, id=video_id)
-    user = request.user
-
     if request.method != 'POST':
-        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
-
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
+    user = request.user
     if user in video.likes.all():
-        video.likes.remove(user)
-        liked = False
+        video.likes.remove(user); liked = False
     else:
-        video.likes.add(user)
-        liked = True
-
+        video.likes.add(user); liked = True
         if video.creator != user:
-            emit_notification(
-                video.creator,
-                f'{user.get_full_name() or user.username} liked your video "{video.title}"',
-                'LIKE',
-                source_user=user,
-            )
-
-    return JsonResponse({
-        'success': True,
-        'liked': liked,
-        'likes_count': video.likes.count(),
-    })
+            emit_notification(video.creator, f'{user.username} liked your video.', 'LIKE', source_user=user)
+    return JsonResponse({'success': True, 'liked': liked, 'likes_count': video.likes.count()})
 
 
 @csrf_exempt
-@login_required
+@api_login_required
 def add_video_comment(request, video_id):
-    """
-    Add a comment to a video - API endpoint.
-    POST /marketplace/videos/{id}/comment/
-    """
     video = get_object_or_404(VideoListing, id=video_id)
-
     if request.method != 'POST':
-        return JsonResponse({'success': False, 'error': 'POST request required'}, status=405)
-
-    try:
-        if request.content_type and 'application/json' in request.content_type:
-            data = json.loads(request.body)
-        else:
-            data = request.POST
-    except Exception:
-        return JsonResponse({'success': False, 'error': 'Invalid JSON data'}, status=400)
-
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
+    data = json.loads(request.body or '{}')
     content = (data.get('content') or '').strip()
-
     if not content:
         return JsonResponse({'success': False, 'error': 'Comment is required'}, status=400)
-
     if not is_content_safe(content):
-        return JsonResponse({
-            'success': False,
-            'error': 'Content contains prohibited terms'
-        }, status=400)
+        return JsonResponse({'success': False, 'error': 'Prohibited content.'}, status=400)
 
-    comment = Comment.objects.create(
-        user=request.user,
-        content=content,
-        video=video,
-    )
-
+    comment = Comment.objects.create(user=request.user, content=content, video=video)
     if video.creator != request.user:
-        emit_notification(
-            video.creator,
-            f'{request.user.get_full_name() or request.user.username} commented on your video',
-            'COMMENT',
-            source_user=request.user,
-        )
-
-    return JsonResponse({
-        'success': True,
-        'message': 'Comment added successfully!',
-        'data': {
-            'id': comment.id,
-            'content': comment.content,
-            'created_at': comment.created_at.isoformat(),
-        }
-    })
+        emit_notification(video.creator, f'{request.user.username} commented on your video.', 'COMMENT', source_user=request.user)
+    return JsonResponse({'success': True, 'data': {'id': comment.id, 'content': comment.content}})

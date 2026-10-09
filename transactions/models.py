@@ -2,6 +2,7 @@
 from django.db import models
 from django.conf import settings
 from django.utils import timezone
+import uuid
 
 
 class Deal(models.Model):
@@ -23,8 +24,8 @@ class Deal(models.Model):
     listing = models.ForeignKey('marketplace.Listing', on_delete=models.CASCADE, null=True, blank=True)
     video = models.ForeignKey('marketplace.VideoListing', on_delete=models.CASCADE, null=True, blank=True)
 
-    # ---- Snapshot of fees at deal creation ----
-    amount = models.DecimalField(max_digits=15, decimal_places=2)          # base
+    # Snapshot of fees at deal creation
+    amount = models.DecimalField(max_digits=15, decimal_places=2)
     buyer_fee = models.DecimalField(max_digits=15, decimal_places=2, default=0)
     seller_fee = models.DecimalField(max_digits=15, decimal_places=2, default=0)
     platform_fee = models.DecimalField(max_digits=15, decimal_places=2, default=0)
@@ -63,6 +64,10 @@ class Deal(models.Model):
     def __str__(self):
         return f"{self.id} - {self.buyer.username} -> {self.seller.username}"
 
+    @property
+    def is_ticket_deal(self):
+        return self.listing and self.listing.type == 'ticket'
+
 
 class CartItem(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='cart_items')
@@ -87,14 +92,12 @@ class CartItem(models.Model):
 
     @property
     def line_subtotal(self):
-        """Sum of base prices for this line."""
         if self.listing:
             return self.listing.price * self.quantity
         return 0
 
     @property
     def line_buyer_total(self):
-        """Sum of buyer prices for this line."""
         if self.listing:
             return self.listing.buyer_price * self.quantity
         return 0
@@ -176,20 +179,16 @@ class Payment(models.Model):
 
 
 # ============================================================================
-# BANK ACCOUNTS FOR WITHDRAWALS
+# BANK ACCOUNT
 # ============================================================================
 
 class BankAccount(models.Model):
-    """
-    A saved bank account for withdrawals. One active per user.
-    Name must match KYC name (verified via Paystack /bank/resolve).
-    """
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='bank_accounts')
     bank_name = models.CharField(max_length=100)
     bank_code = models.CharField(max_length=20)
     account_number = models.CharField(max_length=20)
-    account_name = models.CharField(max_length=150)     # from Paystack
-    recipient_code = models.CharField(max_length=100)    # Paystack recipient
+    account_name = models.CharField(max_length=150)
+    recipient_code = models.CharField(max_length=100)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -201,3 +200,96 @@ class BankAccount(models.Model):
 
     def __str__(self):
         return f"{self.bank_name} - {self.account_number}"
+
+
+# ============================================================================
+# TICKET — digital asset
+# ============================================================================
+
+class Ticket(models.Model):
+    """
+    A unique digital ticket owned by a buyer.
+
+    State machine:
+      ACTIVE  → just issued, holds signed payload, scannable
+      USED    → scanned by an authorized usher. Locked forever.
+      EXPIRED → event ended before scan.
+
+    Each Ticket row is one QR code. A purchase of 5 tickets = 5 rows.
+    """
+
+    STATUS_CHOICES = [
+        ('ACTIVE', 'Active'),
+        ('USED', 'Used'),
+        ('EXPIRED', 'Expired'),
+    ]
+
+    # UUID primary key — this is the ticket's true identity, embedded in the
+    # signed payload as `ticket_id`.
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+
+    listing = models.ForeignKey(
+        'marketplace.Listing',
+        on_delete=models.CASCADE,
+        related_name='tickets',
+    )
+    buyer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='tickets',
+    )
+    order_deal = models.ForeignKey(
+        Deal,
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name='tickets',
+    )
+
+    # Snapshot of tier at purchase time (so a future listing edit can't change history)
+    tier_badge = models.CharField(max_length=50, blank=True, default='')
+
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='ACTIVE', db_index=True)
+
+    # Signed payload string — what the frontend renders as a QR code
+    payload = models.TextField(blank=True, default='')
+
+    # Redemption tracking
+    scanned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name='tickets_scanned',
+    )
+    scanned_at = models.DateTimeField(null=True, blank=True)
+    redeemed_location = models.CharField(max_length=255, blank=True, default='')
+
+    # Transfer tracking
+    transferred_from = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name='tickets_transferred_away',
+    )
+    transferred_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'transactions_tickets'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['buyer', 'status']),
+            models.Index(fields=['listing', 'status']),
+            models.Index(fields=['status']),
+        ]
+
+    def __str__(self):
+        return f"Ticket {self.id} [{self.status}] {self.listing.title}"
+
+    @property
+    def is_scannable(self):
+        return self.status == 'ACTIVE'
+
+    @property
+    def short_id(self):
+        return str(self.id).split('-')[0].upper()

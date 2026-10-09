@@ -100,7 +100,7 @@ class Command(BaseCommand):
 
             keyword = SLUG_KEYWORDS.get(cat.slug, "product")
             lock = abs(hash(cat.slug)) % 100000
-            src = f"https://loremflickr.com/500/500/{keyword}?lock={lock}"
+            src = f"https://picsum.photos/seed/{cat.slug}/500/500"
 
             self.stdout.write(f"  {cat.name}: fetching {src}")
 

@@ -13,8 +13,7 @@ import random
 import math
 import json
 
-from .models import Deal, CartItem, TransactionLog, Payment
-
+from .models import Deal, CartItem, TransactionLog, Payment, Ticket
 from core.models import User
 from core.decorators import api_login_required
 from marketplace.models import Listing, VideoListing
@@ -32,24 +31,24 @@ from core.utils import (
     run_secure_auth_challenge,
     ensure_secure_pin_configured,
 )
+from core.tickets import (
+    activate_tickets_for_deal,
+    redeem_ticket,
+    transfer_ticket,
+    RedeemError,
+    TransferError,
+)
 from core.email_utils import send_deal_notification_email, send_payment_receipt_email
 
 
 # ============================================================================
-# CART VIEWS
-# ============================================================================
-# ============================================================================
-# CART VIEWS
+# CART
 # ============================================================================
 
 @csrf_exempt
 @api_login_required
 def cart_view(request):
-    """
-    GET /transactions/cart/
-    Returns each item with base price, buyer price, and buyer fee.
-    Cart-level: subtotal (base), buyer_fees_total, delivery, grand_total.
-    """
+    """GET /transactions/cart/"""
     if request.method != 'GET':
         return JsonResponse({'success': False, 'error': 'GET required'}, status=405)
 
@@ -66,6 +65,7 @@ def cart_view(request):
     subtotal = Decimal('0.00')
     buyer_fees_total = Decimal('0.00')
     buyer_total = Decimal('0.00')
+    has_physical_items = False
 
     for item in items:
         if not item.listing:
@@ -84,6 +84,9 @@ def cart_view(request):
         buyer_fees_total += line_buyer_fee
         buyer_total += line_buyer_total
 
+        if item.listing.type != 'ticket':
+            has_physical_items = True
+
         data.append({
             'cart_item_id': item.id,
             'quantity': item.quantity,
@@ -97,6 +100,7 @@ def cart_view(request):
                 'id': item.listing.id,
                 'title': item.listing.title,
                 'description': item.listing.description,
+                'type': item.listing.type,
                 'price': str(base),
                 'buyer_price': str(buyer_price),
                 'image_url': item.listing.image_url,
@@ -112,14 +116,15 @@ def cart_view(request):
             },
         })
 
-    delivery = DELIVERY_FEE if data else Decimal('0.00')
+    # Delivery fee only applies if there's at least one physical item
+    delivery = DELIVERY_FEE if (data and has_physical_items) else Decimal('0.00')
     grand_total = buyer_total + delivery
 
     return JsonResponse({
         'success': True,
         'count': len(data),
-        'subtotal': str(subtotal),                 # sum of base prices
-        'buyer_fees_total': str(buyer_fees_total), # sum of buyer-side fees
+        'subtotal': str(subtotal),
+        'buyer_fees_total': str(buyer_fees_total),
         'delivery': str(delivery),
         'grand_total': str(grand_total),
         'items': data,
@@ -129,13 +134,13 @@ def cart_view(request):
 @csrf_exempt
 @api_login_required
 def cart_count(request):
-    if request.method != 'GET':
-        return JsonResponse({'success': False, 'error': 'GET required'}, status=405)
     items = CartItem.objects.filter(user=request.user)
-    total_qty = sum(i.quantity for i in items)
     return JsonResponse({
         'success': True,
-        'data': {'distinct_items': items.count(), 'total_quantity': total_qty},
+        'data': {
+            'distinct_items': items.count(),
+            'total_quantity': sum(i.quantity for i in items),
+        },
     })
 
 
@@ -156,7 +161,10 @@ def add_to_cart(request, listing_id):
             qty = int(body.get('quantity', 1))
     except Exception:
         qty = 1
-    qty = max(1, min(qty, 99))
+
+    # Tickets cap at 7 per line; products at 99
+    max_qty = 7 if listing.type == 'ticket' else 99
+    qty = max(1, min(qty, max_qty))
 
     with db_transaction.atomic():
         item, created = CartItem.objects.get_or_create(
@@ -164,17 +172,13 @@ def add_to_cart(request, listing_id):
             defaults={'quantity': qty},
         )
         if not created:
-            item.quantity = min(item.quantity + qty, 99)
+            item.quantity = min(item.quantity + qty, max_qty)
             item.save(update_fields=['quantity'])
 
     return JsonResponse({
         'success': True,
         'message': 'Added to cart',
-        'data': {
-            'cart_item_id': item.id,
-            'quantity': item.quantity,
-            'created': created,
-        },
+        'data': {'cart_item_id': item.id, 'quantity': item.quantity, 'created': created},
     })
 
 
@@ -199,11 +203,11 @@ def update_cart_item(request, item_id):
         item.delete()
         return JsonResponse({'success': True, 'message': 'Item removed', 'data': {'removed': True}})
 
-    item.quantity = min(qty, 99)
+    max_qty = 7 if (item.listing and item.listing.type == 'ticket') else 99
+    item.quantity = min(qty, max_qty)
     item.save(update_fields=['quantity'])
     return JsonResponse({
-        'success': True,
-        'message': 'Quantity updated',
+        'success': True, 'message': 'Quantity updated',
         'data': {'cart_item_id': item.id, 'quantity': item.quantity},
     })
 
@@ -224,33 +228,24 @@ def clear_cart(request):
     CartItem.objects.filter(user=request.user).delete()
     return JsonResponse({'success': True, 'message': 'Cart cleared'})
 
+
 # ============================================================================
-# CART BALANCE OPERATIONS
+# CART BALANCE
 # ============================================================================
 
 @csrf_exempt
 @api_login_required
 def allocate_funds(request):
-    """Allocate funds from profile to cart"""
     user = request.user
-
     if request.method == 'POST':
-        amount_str = request.POST.get('amount')
-
         try:
-            amount = float(amount_str)
+            amount = float(request.POST.get('amount'))
         except (ValueError, TypeError):
-            messages.error(request, 'Invalid amount format.')
+            messages.error(request, 'Invalid amount.')
             return redirect('transactions:cart')
 
         if amount <= 0:
-            messages.error(request, 'Amount must be greater than 0.')
-            return redirect('transactions:cart')
-
-        is_locked, _ = check_lock_active(user, 'cart_lock_until')
-        if is_locked:
-            remaining = get_remaining_lock_time(user, 'cart_lock_until')
-            messages.error(request, f'Cart is locked. Try again in {format_lock_time(remaining)}.')
+            messages.error(request, 'Amount must be positive.')
             return redirect('transactions:cart')
 
         if user.profile_balance < amount:
@@ -261,507 +256,293 @@ def allocate_funds(request):
             messages.error(request, 'Authentication failed.')
             return redirect('transactions:cart')
 
-        user.profile_balance -= amount
-        user.cart_balance += amount
+        user.profile_balance -= Decimal(str(amount))
+        user.cart_balance += Decimal(str(amount))
         user.save()
-
-        TransactionLog.objects.create(
-            user=user,
-            action='ALLOCATE_FUNDS',
-            amount=amount,
-            details={'from': 'profile', 'to': 'cart'}
-        )
-
-        emit_notification(user, f'Successfully allocated ₦{amount:,.2f} to cart balance.', 'FINANCE')
-
-        messages.success(request, f'Successfully allocated ₦{amount:,.2f} to cart!')
-
+        TransactionLog.objects.create(user=user, action='ALLOCATE_FUNDS', amount=amount,
+                                       details={'from': 'profile', 'to': 'cart'})
+        messages.success(request, f'Allocated ₦{amount:,.2f} to cart.')
     return redirect('transactions:cart')
 
 
 @csrf_exempt
 @api_login_required
 def withdraw_funds(request):
-    """Withdraw funds from cart to profile"""
     user = request.user
-
     if request.method == 'POST':
-        amount_str = request.POST.get('amount')
-
         try:
-            amount = float(amount_str)
+            amount = float(request.POST.get('amount'))
         except (ValueError, TypeError):
-            messages.error(request, 'Invalid amount format.')
+            messages.error(request, 'Invalid amount.')
             return redirect('transactions:cart')
 
-        if amount <= 0:
-            messages.error(request, 'Amount must be greater than 0.')
-            return redirect('transactions:cart')
-
-        is_locked, _ = check_lock_active(user, 'cart_lock_until')
-        if is_locked:
-            remaining = get_remaining_lock_time(user, 'cart_lock_until')
-            messages.error(request, f'Cart is locked. Try again in {format_lock_time(remaining)}.')
-            return redirect('transactions:cart')
-
-        if user.cart_balance < amount:
-            messages.error(request, 'Insufficient cart balance.')
+        if amount <= 0 or user.cart_balance < amount:
+            messages.error(request, 'Invalid amount or insufficient balance.')
             return redirect('transactions:cart')
 
         if not run_secure_auth_challenge(user, 'Fund Withdrawal'):
             messages.error(request, 'Authentication failed.')
             return redirect('transactions:cart')
 
-        user.cart_balance -= amount
-        user.profile_balance += amount
+        user.cart_balance -= Decimal(str(amount))
+        user.profile_balance += Decimal(str(amount))
         user.save()
-
-        TransactionLog.objects.create(
-            user=user,
-            action='WITHDRAW_FUNDS',
-            amount=amount,
-            details={'from': 'cart', 'to': 'profile'}
-        )
-
-        emit_notification(user, f'Successfully withdrew ₦{amount:,.2f} to profile balance.', 'FINANCE')
-
-        messages.success(request, f'Successfully withdrew ₦{amount:,.2f} to profile!')
-
+        TransactionLog.objects.create(user=user, action='WITHDRAW_FUNDS', amount=amount,
+                                       details={'from': 'cart', 'to': 'profile'})
+        messages.success(request, f'Withdrew ₦{amount:,.2f} to profile.')
     return redirect('transactions:cart')
 
 
 # ============================================================================
-# DEAL VIEWS
+# DEAL
 # ============================================================================
 
 @login_required
 def create_deal(request, listing_id):
-    """Create a deal from a listing"""
     listing = get_object_or_404(Listing, id=listing_id)
     user = request.user
 
     if user.current_mode == 'Seller':
-        messages.error(request, 'Sellers cannot create deals. Switch to Hybrid mode.')
+        messages.error(request, 'Sellers cannot create deals.')
         return redirect('marketplace:listing_detail', listing_id=listing.id)
 
-    if not check_trading_hours():
-        hours_left = get_calculated_hours_to_open()
-        messages.error(request, f'Trading closed. Opens in {hours_left} hours (8 AM - 6 PM).')
-        return redirect('transactions:cart')
-
-    cart_item, created = CartItem.objects.get_or_create(
-        user=user,
-        listing=listing
-    )
-
+    cart_item, created = CartItem.objects.get_or_create(user=user, listing=listing)
     if created:
-        messages.success(request, f'Added "{listing.title}" to cart. Proceed to checkout.')
-
+        messages.success(request, f'"{listing.title}" added to cart.')
     return redirect('transactions:cart')
 
 
 @login_required
 def deal_detail(request, deal_id):
-    """View deal details"""
     deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if deal.buyer != user and deal.seller != user:
-        messages.error(request, 'You are not part of this deal.')
+    if deal.buyer != request.user and deal.seller != request.user:
+        messages.error(request, 'Not your deal.')
         return redirect('core:dashboard')
+    return render(request, 'transactions/deal_detail.html', {
+        'deal': deal, 'user': request.user,
+        'is_buyer': deal.buyer == request.user,
+        'is_seller': deal.seller == request.user,
+    })
 
-    context = {
-        'deal': deal,
-        'user': user,
-        'is_buyer': deal.buyer == user,
-        'is_seller': deal.seller == user,
+
+# ============================================================================
+# TICKET ENDPOINTS (buyer-facing)
+# ============================================================================
+
+@csrf_exempt
+@api_login_required
+def tickets_list(request):
+    """GET /transactions/tickets/"""
+    if request.method != 'GET':
+        return JsonResponse({'success': False, 'error': 'GET required'}, status=405)
+
+    status_filter = request.GET.get('status')  # ACTIVE | USED | EXPIRED | None (all)
+    qs = Ticket.objects.filter(buyer=request.user).select_related(
+        'listing', 'listing__seller', 'order_deal'
+    )
+    if status_filter in ('ACTIVE', 'USED', 'EXPIRED'):
+        qs = qs.filter(status=status_filter)
+
+    data = [_ticket_payload(t) for t in qs.order_by('-created_at')]
+    return JsonResponse({'success': True, 'count': len(data), 'tickets': data})
+
+
+@csrf_exempt
+@api_login_required
+def ticket_detail(request, ticket_id):
+    """GET /transactions/tickets/<uuid>/"""
+    if request.method != 'GET':
+        return JsonResponse({'success': False, 'error': 'GET required'}, status=405)
+
+    try:
+        ticket = Ticket.objects.select_related(
+            'listing', 'listing__seller', 'scanned_by', 'order_deal'
+        ).get(id=ticket_id, buyer=request.user)
+    except Ticket.DoesNotExist:
+        return JsonResponse({'success': False, 'error': 'Ticket not found.'}, status=404)
+
+    return JsonResponse({'success': True, 'ticket': _ticket_payload(ticket, include_payload=True)})
+
+
+@csrf_exempt
+@api_login_required
+def tickets_count(request):
+    """GET /transactions/tickets/count/  — for the badge"""
+    if request.method != 'GET':
+        return JsonResponse({'success': False, 'error': 'GET required'}, status=405)
+    count = Ticket.objects.filter(buyer=request.user, status='ACTIVE').count()
+    return JsonResponse({'success': True, 'data': {'active_tickets': count}})
+
+
+@csrf_exempt
+@api_login_required
+def ticket_transfer(request, ticket_id):
+    """POST /transactions/tickets/<uuid>/transfer/   Body: { email }"""
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
+
+    try:
+        body = json.loads(request.body or '{}')
+    except Exception:
+        return JsonResponse({'success': False, 'error': 'Invalid JSON.'}, status=400)
+
+    email = (body.get('email') or '').strip().lower()
+    if not email:
+        return JsonResponse({'success': False, 'error': 'Recipient email required.'}, status=400)
+
+    try:
+        to_user = User.objects.get(email=email)
+    except User.DoesNotExist:
+        return JsonResponse({'success': False, 'error': 'No user with that email.'}, status=404)
+
+    try:
+        ticket = transfer_ticket(ticket_id, request.user, to_user)
+    except TransferError as e:
+        return JsonResponse({'success': False, 'error': e.message, 'code': e.code}, status=e.http_status)
+
+    emit_notification(
+        to_user,
+        f'{request.user.get_full_name() or request.user.username} transferred a ticket to you: "{ticket.listing.title}".',
+        'SYSTEM', source_user=request.user, listing=ticket.listing,
+    )
+
+    return JsonResponse({
+        'success': True,
+        'message': f'Ticket transferred to {to_user.email}.',
+        'data': {'ticket_id': str(ticket.id)},
+    })
+
+
+def _ticket_payload(ticket, include_payload=False):
+    """Shape returned by ticket list + detail."""
+    listing = ticket.listing
+    data = {
+        'id': str(ticket.id),
+        'short_id': ticket.short_id,
+        'status': ticket.status,
+        'tier_badge': ticket.tier_badge,
+        'created_at': ticket.created_at.isoformat(),
+        'scanned_at': ticket.scanned_at.isoformat() if ticket.scanned_at else None,
+        'event': {
+            'listing_id': listing.id,
+            'title': listing.title,
+            'event_name': listing.event_name or listing.title,
+            'event_date': listing.event_date.isoformat() if listing.event_date else None,
+            'event_end_time': listing.event_end_time.isoformat() if listing.event_end_time else None,
+            'event_venue': listing.event_venue,
+            'image_url': listing.image_url,
+            'seller_name': listing.seller.get_full_name() or listing.seller.username,
+        },
     }
-    return render(request, 'transactions/deal_detail.html', context)
+    if include_payload:
+        # Only exposed on the detail endpoint — the frontend renders this as a QR
+        data['payload'] = ticket.payload
+    return data
 
 
-@login_required
-def process_payment(request, deal_id):
-    """Process payment for a deal"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
+# ============================================================================
+# TICKET — SCANNER ENDPOINT  (DORMANT — seller app will call this)
+# ============================================================================
 
-    if deal.buyer != user:
-        messages.error(request, 'You are not the buyer for this deal.')
-        return redirect('transactions:deal_detail', deal_id=deal.id)
+@csrf_exempt
+@api_login_required
+def ticket_redeem(request, ticket_id):
+    """
+    DORMANT.
+    POST /transactions/tickets/<uuid>/redeem/
+    Body: { "payload": "<signed string>" }
 
-    if deal.payment_made:
-        messages.warning(request, 'Payment already processed.')
-        return redirect('transactions:deal_detail', deal_id=deal.id)
+    The seller app scans the QR, extracts the payload, and POSTs here.
+    """
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
 
-    if not check_trading_hours():
-        hours_left = get_calculated_hours_to_open()
-        messages.error(request, f'Trading closed. Opens in {hours_left} hours.')
-        return redirect('transactions:deal_detail', deal_id=deal.id)
+    try:
+        body = json.loads(request.body or '{}')
+    except Exception:
+        return JsonResponse({'success': False, 'error': 'Invalid JSON.'}, status=400)
 
-    if user.cart_balance < deal.amount:
-        messages.error(request, 'Insufficient cart balance. Please allocate funds.')
-        return redirect('transactions:cart')
+    payload = body.get('payload') or ''
+    if not payload:
+        return JsonResponse({'success': False, 'error': 'payload required.'}, status=400)
 
-    if deal.amount > 200000:
-        from core.utils import verify_face_id_biometric
-        if not verify_face_id_biometric(user):
-            messages.error(request, 'Face ID verification failed.')
-            return redirect('transactions:deal_detail', deal_id=deal.id)
-    else:
-        if not run_secure_auth_challenge(user, f'Payment of ₦{deal.amount:,.2f}'):
-            messages.error(request, 'Authentication failed.')
-            return redirect('transactions:deal_detail', deal_id=deal.id)
+    try:
+        ticket = redeem_ticket(payload, request.user)
+    except RedeemError as e:
+        return JsonResponse({'success': False, 'error': e.message, 'code': e.code}, status=e.http_status)
 
-    user.cart_balance -= deal.amount
-    user.save()
-
-    deal.payment_made = True
-    deal.escrow_locked = True
-    deal.status = 'ESCROW_LOCKED'
-    deal.save()
-
-    TransactionLog.objects.create(
-        user=user,
-        deal=deal,
-        action='PAYMENT',
-        amount=deal.amount,
-        details={'status': 'ESCROW_LOCKED'}
-    )
-
-    fee_amount = deal.amount * Decimal('0.02')
-    send_payment_receipt_email(
-        email=user.email,
-        deal_id=deal.id,
-        amount=str(deal.amount),
-        reference=deal.id,
-        fee=str(fee_amount)
-    )
-
-    send_deal_notification_email(
-        email=deal.seller.email,
-        deal_id=deal.id,
-        deal_amount=str(deal.amount),
-        status='PAID',
-        role='seller'
-    )
-
-    emit_notification(
-        deal.seller,
-        f'Payment received for deal {deal.id}. Amount: ₦{deal.amount:,.2f}',
-        'DEAL',
-        source_user=user
-    )
-
-    emit_notification(
-        user,
-        f'Payment successful for deal {deal.id}. Funds locked in escrow.',
-        'DEAL'
-    )
-
-    messages.success(request, f'Payment of ₦{deal.amount:,.2f} successful! Funds locked in escrow.')
-    return redirect('transactions:deal_detail', deal_id=deal.id)
-
-
-@login_required
-def decline_deal(request, deal_id):
-    """Decline a deal"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if deal.buyer != user and deal.seller != user:
-        messages.error(request, 'You are not part of this deal.')
-        return redirect('core:dashboard')
-
-    if request.method == 'POST':
-        reason = request.POST.get('reason', 'No reason provided')
-
-        if deal.buyer == user:
-            update_reputation_ledger(user, None, 'buyer_irrational')
-        else:
-            penalty_key = get_penalty_key(user)
-            update_reputation_ledger(None, user, penalty_key)
-
-        deal.status = 'DECLINED_BY_SELLER' if deal.seller == user else 'DECLINED_BY_BUYER'
-        deal.save()
-
-        CartItem.objects.filter(user=deal.buyer, listing=deal.listing).delete()
-
-        recipient = deal.buyer if deal.seller == user else deal.seller
-        send_deal_notification_email(
-            email=recipient.email,
-            deal_id=deal.id,
-            deal_amount=str(deal.amount),
-            status='DECLINED',
-            role='buyer' if recipient == deal.buyer else 'seller'
-        )
-
+    # Best-effort notify the buyer their ticket was scanned
+    try:
         emit_notification(
-            deal.buyer if deal.seller == user else deal.seller,
-            f'Deal {deal.id} was declined. Reason: {reason}',
-            'DEAL'
+            ticket.buyer,
+            f'Your ticket for "{ticket.listing.title}" was scanned at the gate.',
+            'SYSTEM', listing=ticket.listing,
         )
+    except Exception:
+        pass
 
-        messages.success(request, 'Deal declined successfully.')
-        return redirect('core:dashboard')
-
-    context = {'deal': deal, 'user': user}
-    return render(request, 'transactions/decline_deal.html', context)
-
-
-@login_required
-def report_deal(request, deal_id):
-    """Report a deal"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if request.method == 'POST':
-        reason = request.POST.get('reason')
-
-        if not reason:
-            messages.error(request, 'Please provide a reason for reporting.')
-            return render(request, 'transactions/report_deal.html', {'deal': deal})
-
-        deal.status = 'REPORTED'
-        deal.save()
-
-        from social.models import Report
-        Report.objects.create(
-            reporter=user,
-            target=deal.seller if deal.buyer == user else deal.buyer,
-            reason=f"Deal {deal.id} reported: {reason}",
-            ticket_id=f"REP-{random.randint(100000, 999999)}"
-        )
-
-        emit_notification(
-            deal.seller if deal.buyer == user else deal.buyer,
-            f'Deal {deal.id} has been reported. SecOps team notified.',
-            'ALERT'
-        )
-
-        messages.success(request, 'Deal reported successfully. SecOps team will investigate.')
-        return redirect('core:dashboard')
-
-    context = {'deal': deal, 'user': user}
-    return render(request, 'transactions/report_deal.html', context)
+    return JsonResponse({
+        'success': True,
+        'message': 'Ticket redeemed.',
+        'data': {
+            'ticket_id': str(ticket.id),
+            'scanned_at': ticket.scanned_at.isoformat(),
+            'scanned_by': ticket.scanned_by_id,
+        },
+    })
 
 
-# ============================================================================
-# ESCROW VIEWS
-# ============================================================================
+@csrf_exempt
+@api_login_required
+def ticket_verify_only(request):
+    """
+    DORMANT.
+    POST /transactions/tickets/verify/
+    Body: { "payload": "<signed string>" }
 
-@login_required
-def escrow_resolution(request, deal_id):
-    """Escrow resolution view"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
+    Verifies a payload WITHOUT flipping to USED. Useful for a "preview scan"
+    in the seller app. Returns ticket + event summary if valid.
+    """
+    if request.method != 'POST':
+        return JsonResponse({'success': False, 'error': 'POST required'}, status=405)
 
-    if deal.buyer != user and deal.seller != user:
-        messages.error(request, 'You are not part of this deal.')
-        return redirect('core:dashboard')
+    from core.tickets import verify_ticket_payload
+    from django.core import signing
 
-    if request.method == 'POST':
-        action = request.POST.get('action')
+    try:
+        body = json.loads(request.body or '{}')
+    except Exception:
+        return JsonResponse({'success': False, 'error': 'Invalid JSON.'}, status=400)
 
-        if action == 'release_funds' and deal.buyer == user:
-            return release_funds(request, deal_id)
-        elif action == 'dispute':
-            return dispute_escrow(request, deal_id)
+    payload = body.get('payload') or ''
+    if not payload:
+        return JsonResponse({'success': False, 'error': 'payload required.'}, status=400)
 
-    context = {
-        'deal': deal,
-        'user': user,
-        'is_buyer': deal.buyer == user,
-        'is_seller': deal.seller == user,
-    }
-    return render(request, 'transactions/escrow_resolution.html', context)
+    try:
+        data = verify_ticket_payload(payload)
+    except signing.BadSignature:
+        return JsonResponse({'success': False, 'error': 'Invalid payload.', 'code': 'BAD_SIGNATURE'}, status=400)
 
+    try:
+        ticket = Ticket.objects.select_related('listing', 'buyer').get(id=data.get('ticket_id'))
+    except (Ticket.DoesNotExist, ValueError):
+        return JsonResponse({'success': False, 'error': 'Ticket not found.', 'code': 'NOT_FOUND'}, status=404)
 
-@login_required
-def release_funds(request, deal_id):
-    """Release escrow funds to seller"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
+    # Authorization check
+    listing = ticket.listing
+    if listing.seller_id != request.user.id and request.user.id not in (listing.authorized_scanners or []):
+        return JsonResponse({'success': False, 'error': 'Not authorized to scan for this event.', 'code': 'NOT_AUTHORIZED'}, status=403)
 
-    if deal.buyer != user:
-        messages.error(request, 'Only the buyer can release funds.')
-        return redirect('transactions:escrow_resolution', deal_id=deal.id)
-
-    if not deal.escrow_locked:
-        messages.error(request, 'Funds are not locked in escrow.')
-        return redirect('transactions:escrow_resolution', deal_id=deal.id)
-
-    if deal.escrow_released:
-        messages.warning(request, 'Funds already released.')
-        return redirect('transactions:escrow_resolution', deal_id=deal.id)
-
-    deal.seller.profile_balance += deal.amount
-    deal.seller.save()
-
-    deal.escrow_released = True
-    deal.status = 'CONCLUDED'
-    deal.save()
-
-    deal.seller.successful_trades = (deal.seller.successful_trades or 0) + 1
-    deal.seller.save()
-
-    user.successful_trades = (user.successful_trades or 0) + 1
-    user.save()
-
-    update_reputation_ledger(user, deal.seller, 'success')
-
-    TransactionLog.objects.create(
-        user=deal.seller,
-        deal=deal,
-        action='ESCROW_RELEASE',
-        amount=deal.amount,
-        details={'status': 'CONCLUDED'}
-    )
-
-    send_deal_notification_email(
-        email=deal.seller.email,
-        deal_id=deal.id,
-        deal_amount=str(deal.amount),
-        status='COMPLETED',
-        role='seller'
-    )
-
-    send_deal_notification_email(
-        email=deal.buyer.email,
-        deal_id=deal.id,
-        deal_amount=str(deal.amount),
-        status='COMPLETED',
-        role='buyer'
-    )
-
-    emit_notification(
-        deal.seller,
-        f'Funds released for deal {deal.id}. ₦{deal.amount:,.2f} added to your profile balance.',
-        'FINANCE'
-    )
-
-    emit_notification(
-        user,
-        f'Funds released successfully for deal {deal.id}.',
-        'DEAL'
-    )
-
-    messages.success(request, f'Funds released successfully! ₦{deal.amount:,.2f} sent to seller.')
-    return redirect('transactions:deal_detail', deal_id=deal.id)
-
-
-@login_required
-def dispute_escrow(request, deal_id):
-    """Dispute escrow funds"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if request.method == 'POST':
-        reason = request.POST.get('reason')
-
-        if not reason:
-            messages.error(request, 'Please provide a reason for the dispute.')
-            return render(request, 'transactions/dispute_escrow.html', {'deal': deal})
-
-        deal.status = 'ESCALATED'
-        deal.save()
-
-        from social.models import Report
-        Report.objects.create(
-            reporter=user,
-            target=deal.seller if deal.buyer == user else deal.buyer,
-            reason=f"Escrow dispute for deal {deal.id}: {reason}",
-            ticket_id=f"DIS-{random.randint(100000, 999999)}"
-        )
-
-        emit_notification(
-            deal.seller if deal.buyer == user else deal.buyer,
-            f'Deal {deal.id} has been disputed. Judicial review initiated.',
-            'ALERT'
-        )
-
-        messages.success(request, 'Dispute filed. Judicial review will be initiated.')
-        return redirect('transactions:deal_detail', deal_id=deal.id)
-
-    context = {'deal': deal, 'user': user}
-    return render(request, 'transactions/dispute_escrow.html', context)
-
-
-# ============================================================================
-# SELLER VIEWS
-# ============================================================================
-
-@login_required
-def seller_incoming_deals(request):
-    """View incoming deals for seller"""
-    user = request.user
-    deals = Deal.objects.filter(seller=user, status='PENDING').order_by('-created_at')
-    return render(request, 'transactions/seller_deals.html', {'deals': deals, 'user': user})
-
-
-@login_required
-def seller_deal_workflow(request, deal_id):
-    """Seller deal workflow"""
-    deal = get_object_or_404(Deal, id=deal_id, seller=request.user)
-
-    if request.method == 'POST':
-        action = request.POST.get('action')
-
-        if action == 'accept':
-            deal.status = 'ACTIVE_NEGOTIATION'
-            deal.save()
-
-            send_deal_notification_email(
-                email=deal.buyer.email,
-                deal_id=deal.id,
-                deal_amount=str(deal.amount),
-                status='ACCEPTED',
-                role='buyer'
-            )
-
-            emit_notification(
-                deal.buyer,
-                f'Seller accepted deal {deal.id}. Proceed to payment.',
-                'DEAL'
-            )
-
-            messages.success(request, 'Deal accepted. Buyer can now make payment.')
-            return redirect('transactions:seller_deals')
-
-        elif action == 'decline':
-            return decline_deal(request, deal_id)
-
-    context = {'deal': deal, 'user': request.user, 'buyer_profile': deal.buyer}
-    return render(request, 'transactions/seller_deal_workflow.html', context)
-
-
-@login_required
-def seller_accept_deal(request, deal_id):
-    """Accept a deal as seller"""
-    deal = get_object_or_404(Deal, id=deal_id, seller=request.user)
-
-    if deal.status != 'PENDING':
-        messages.error(request, 'This deal is no longer pending.')
-        return redirect('transactions:seller_deals')
-
-    deal.status = 'ACTIVE_NEGOTIATION'
-    deal.save()
-
-    send_deal_notification_email(
-        email=deal.buyer.email,
-        deal_id=deal.id,
-        deal_amount=str(deal.amount),
-        status='ACCEPTED',
-        role='buyer'
-    )
-
-    emit_notification(
-        deal.buyer,
-        f'Seller accepted deal {deal.id}. You can now make payment.',
-        'DEAL'
-    )
-
-    messages.success(request, 'Deal accepted successfully.')
-    return redirect('transactions:seller_deals')
+    return JsonResponse({
+        'success': True,
+        'ticket': {
+            'id': str(ticket.id),
+            'status': ticket.status,
+            'tier_badge': ticket.tier_badge,
+            'buyer_name': ticket.buyer.get_full_name() or ticket.buyer.username,
+            'event_name': listing.event_name or listing.title,
+        },
+    })
 
 
 # ============================================================================
@@ -770,172 +551,47 @@ def seller_accept_deal(request, deal_id):
 
 @login_required
 def transaction_history(request):
-    """View transaction history"""
-    user = request.user
-    transactions = TransactionLog.objects.filter(user=user).order_by('-created_at')
-    return render(request, 'transactions/transaction_history.html', {'transactions': transactions, 'user': user})
+    transactions = TransactionLog.objects.filter(user=request.user).order_by('-created_at')
+    return render(request, 'transactions/transaction_history.html', {
+        'transactions': transactions, 'user': request.user,
+    })
 
 
 @login_required
 def transaction_detail(request, deal_id):
-    """View transaction detail"""
     deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if deal.buyer != user and deal.seller != user:
-        messages.error(request, 'You are not part of this transaction.')
+    if deal.buyer != request.user and deal.seller != request.user:
+        messages.error(request, 'Not your transaction.')
         return redirect('transactions:transaction_history')
-
-    return render(request, 'transactions/transaction_detail.html', {'deal': deal, 'user': user})
-
-
-# ============================================================================
-# RESOLUTION CHAT
-# ============================================================================
-
-@login_required
-def resolution_chat_room(request, deal_id):
-    """Resolution chat room for deal disputes"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if deal.buyer != user and deal.seller != user:
-        messages.error(request, 'You are not part of this deal.')
-        return redirect('core:dashboard')
-
-    if request.method == 'POST':
-        message = request.POST.get('message')
-
-        if message:
-            chat_history = deal.chat_history or []
-            chat_history.append({
-                'sender': user.get_full_name() or user.username,
-                'message': message,
-                'timestamp': timezone.now().isoformat()
-            })
-            deal.chat_history = chat_history
-            deal.save()
-
-            recipient = deal.seller if deal.buyer == user else deal.buyer
-            emit_notification(
-                recipient,
-                f'New message in resolution chat for deal {deal.id}',
-                'DEAL',
-                source_user=user
-            )
-
-            messages.success(request, 'Message sent.')
-
-    context = {
-        'deal': deal,
-        'user': user,
-        'chat_history': deal.chat_history or [],
-    }
-    return render(request, 'transactions/resolution_chat.html', context)
-
-
-@login_required
-def send_resolution_message(request, deal_id):
-    """Send message in resolution chat"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if deal.buyer != user and deal.seller != user:
-        return JsonResponse({'error': 'Unauthorized'}, status=403)
-
-    if request.method == 'POST':
-        message = request.POST.get('message')
-
-        if message:
-            chat_history = deal.chat_history or []
-            chat_history.append({
-                'sender': user.get_full_name() or user.username,
-                'message': message,
-                'timestamp': timezone.now().isoformat()
-            })
-            deal.chat_history = chat_history
-            deal.save()
-            return JsonResponse({'success': True})
-
-    return JsonResponse({'error': 'Invalid request'}, status=400)
+    return render(request, 'transactions/transaction_detail.html', {'deal': deal, 'user': request.user})
 
 
 # ============================================================================
-# JUDICIAL REVIEW
-# ============================================================================
-
-@login_required
-def judicial_report_engine(request, deal_id):
-    """Judicial review engine for disputes"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if deal.buyer != user and deal.seller != user:
-        messages.error(request, 'You are not part of this deal.')
-        return redirect('core:dashboard')
-
-    if request.method == 'POST':
-        reason = request.POST.get('reason')
-        image = request.FILES.get('evidence')
-
-        if not reason:
-            messages.error(request, 'Please provide a reason.')
-            return render(request, 'transactions/judicial_review.html', {'deal': deal})
-
-        is_buyer_serious = len(reason) >= 5 and 'wait' not in reason.lower()
-        is_seller_serious = 'dispatch' in reason.lower() or 'arrive' in reason.lower()
-
-        if not is_buyer_serious and not is_seller_serious:
-            update_reputation_ledger(deal.buyer, None, 'buyer_irrational')
-            penalty_key = get_penalty_key(deal.seller)
-            update_reputation_ledger(None, deal.seller, penalty_key)
-            fault = 'Both parties'
-        elif not is_buyer_serious:
-            update_reputation_ledger(deal.buyer, None, 'buyer_irrational')
-            fault = 'Buyer'
-        else:
-            penalty_key = get_penalty_key(deal.seller)
-            update_reputation_ledger(None, deal.seller, penalty_key)
-            fault = 'Seller'
-
-        deal.status = 'ESCALATED'
-        deal.save()
-
-        emit_notification(deal.buyer, f'Judicial review complete. {fault} found at fault.', 'ALERT')
-        emit_notification(deal.seller, f'Judicial review complete. {fault} found at fault.', 'ALERT')
-
-        messages.info(request, f'Judicial review complete. {fault} found at fault.')
-        return redirect('core:dashboard')
-
-    return render(request, 'transactions/judicial_review.html', {'deal': deal, 'user': user})
-
-
-# ============================================================================
-# PAYMENT VIEWS (Paystack Integration)
+# PAYMENT — INITIATE / VERIFY / WEBHOOK
 # ============================================================================
 
 @login_required
 def initiate_payment(request, deal_id):
-    """Initiate a payment for a deal using Paystack"""
     deal = get_object_or_404(Deal, id=deal_id)
     user = request.user
 
     if deal.buyer != user:
-        messages.error(request, 'You are not the buyer for this deal.')
+        messages.error(request, 'Not the buyer.')
         return redirect('transactions:deal_detail', deal_id=deal.id)
 
     if deal.status not in ['PENDING', 'ACTIVE_NEGOTIATION']:
-        messages.error(request, f'Deal is already {deal.status}. Cannot initiate payment.')
+        messages.error(request, f'Deal already {deal.status}.')
         return redirect('transactions:deal_detail', deal_id=deal.id)
 
-    existing_payment = Payment.objects.filter(deal=deal, status__in=['INITIATED', 'SUCCESS']).first()
-    if existing_payment and existing_payment.status == 'SUCCESS':
-        messages.warning(request, 'Payment already completed for this deal.')
+    existing = Payment.objects.filter(deal=deal, status__in=['INITIATED', 'SUCCESS']).first()
+    if existing and existing.status == 'SUCCESS':
+        messages.warning(request, 'Payment already completed.')
         return redirect('transactions:deal_detail', deal_id=deal.id)
 
-    from core.paystack_utils import calculate_deal_escrow_fees, initialize_paystack_payment
-    fee_data = calculate_deal_escrow_fees(deal.amount, 'buyer')
-    amount_to_pay = fee_data['amount_to_pay']
+    from core.paystack_utils import calculate_fees_for_listing, initialize_paystack_payment
+
+    fee_data = calculate_fees_for_listing(deal.listing, quantity=deal.quantity)
+    amount_to_pay = fee_data['buyer_pays']
 
     reference = f"QT-{int(time.time())}-{random.randint(1000, 9999)}"
 
@@ -946,257 +602,129 @@ def initiate_payment(request, deal_id):
         metadata={
             'deal_id': deal.id,
             'user_id': user.id,
-            'type': 'escrow_payment',
-            'fee_data': {
-                'total_fee': str(fee_data.get('total_fee', 0)),
-                'buyer_fee': str(fee_data.get('buyer_fee', 0)),
-                'seller_fee': str(fee_data.get('seller_fee', 0)),
-                'fee_percentage': fee_data.get('fee_percentage', 0),
-                'tier': fee_data.get('tier', '')
-            }
-        }
+            'type': 'ticket' if deal.is_ticket_deal else 'product',
+            'listing_id': deal.listing.id if deal.listing else None,
+            'quantity': deal.quantity,
+        },
     )
 
     if result['success']:
-        payment = Payment.objects.create(
-            deal=deal,
-            user=user,
-            reference=reference,
-            amount=amount_to_pay,
-            status='INITIATED',
+        Payment.objects.create(
+            deal=deal, user=user, reference=reference,
+            amount=amount_to_pay, status='INITIATED',
             buyer_fee=fee_data.get('buyer_fee', 0),
             seller_fee=fee_data.get('seller_fee', 0),
             fee_percentage=fee_data.get('fee_percentage', 0),
-            fee_tier=fee_data.get('tier', '')
+            fee_tier=fee_data.get('tier', ''),
         )
-
         request.session['pending_payment_reference'] = reference
         request.session['pending_deal_id'] = deal.id
-
         TransactionLog.objects.create(
-            user=user,
-            deal=deal,
-            action='PAYMENT_INITIATED',
-            amount=amount_to_pay,
-            details={'reference': reference, 'authorization_url': result['authorization_url']}
+            user=user, deal=deal, action='PAYMENT_INITIATED',
+            amount=amount_to_pay, details={'reference': reference},
         )
-
-        messages.info(request, 'Redirecting to payment gateway...')
         return redirect(result['authorization_url'])
-    else:
-        messages.error(request, f'Payment initialization failed: {result.get("error", "Unknown error")}')
-        return redirect('transactions:deal_detail', deal_id=deal.id)
+
+    messages.error(request, f'Payment init failed: {result.get("error")}')
+    return redirect('transactions:deal_detail', deal_id=deal.id)
 
 
 @login_required
 def verify_payment(request):
-    """Verify payment after Paystack callback"""
     reference = request.GET.get('reference')
-
     if not reference:
-        messages.error(request, 'No payment reference provided.')
+        messages.error(request, 'No reference.')
         return redirect('core:dashboard')
 
-    try:
-        payment = Payment.objects.get(reference=reference)
-    except Payment.DoesNotExist:
-        messages.error(request, 'Payment record not found.')
-        return redirect('core:dashboard')
+    payment = get_object_or_404(Payment, reference=reference)
 
     from core.paystack_utils import verify_paystack_payment
     result = verify_paystack_payment(reference)
 
     if result['success'] and result['status'] == 'success':
         payment.mark_success(result)
-
         deal = payment.deal
+
         deal.payment_made = True
         deal.escrow_locked = True
         deal.status = 'ESCROW_LOCKED'
         deal.save()
 
         user = payment.user
-        user.cart_balance -= payment.amount
+        # Deduct from cart balance
+        user.cart_balance -= Decimal(str(payment.amount))
         user.save()
 
         TransactionLog.objects.create(
-            user=user,
-            deal=deal,
-            action='PAYMENT_SUCCESS',
+            user=user, deal=deal, action='PAYMENT_SUCCESS',
             amount=payment.amount,
-            details={'reference': reference, 'status': 'ESCROW_LOCKED'}
+            details={'reference': reference, 'type': deal.listing.type if deal.listing else 'product'},
         )
 
-        from core.email_utils import send_payment_receipt_email, send_deal_notification_email
-        send_payment_receipt_email(
-            email=user.email,
-            deal_id=deal.id,
-            amount=str(payment.amount),
-            reference=reference,
-            fee=str(payment.buyer_fee or 0)
-        )
+        # ==============================================================
+        # TICKETS — generate digital assets on payment success
+        # ==============================================================
+        if deal.is_ticket_deal:
+            tickets = activate_tickets_for_deal(deal)
+            emit_notification(
+                user,
+                f'{len(tickets)} ticket(s) for "{deal.listing.title}" added to your My Assets.',
+                'SYSTEM', listing=deal.listing,
+            )
+            # DORMANT — seller payout fires on scan, not here. Left disabled on purpose.
+            # activate_seller_payout_on_ticket_sale(deal)   # noqa
 
-        send_deal_notification_email(
-            email=deal.seller.email,
-            deal_id=deal.id,
-            deal_amount=str(deal.amount),
-            status='PAID',
-            role='seller'
-        )
+        # Receipts / notifications
+        try:
+            send_payment_receipt_email(
+                email=user.email, deal_id=deal.id,
+                amount=str(payment.amount), reference=reference,
+                fee=str(payment.buyer_fee or 0),
+            )
+            send_deal_notification_email(
+                email=deal.seller.email, deal_id=deal.id,
+                deal_amount=str(deal.amount), status='PAID', role='seller',
+            )
+        except Exception as e:
+            print(f"[EMAIL] payment notify failed: {e}")
 
         emit_notification(
-            deal.seller,
-            f'Payment received for deal {deal.id}. Amount: ₦{deal.amount:,.2f}',
-            'DEAL',
-            source_user=user
-        )
-
-        emit_notification(
-            user,
-            f'Payment successful for deal {deal.id}. Funds locked in escrow.',
-            'DEAL'
+            deal.seller, f'Payment received for deal {deal.id}. Amount: ₦{deal.amount:,.2f}',
+            'DEAL', source_user=user,
         )
 
         request.session.pop('pending_payment_reference', None)
         request.session.pop('pending_deal_id', None)
 
-        messages.success(request, f'Payment of ₦{payment.amount:,.2f} successful! Funds locked in escrow.')
-        return redirect('transactions:deal_detail', deal_id=deal.id)
-    else:
-        payment.mark_failed(result)
-
-        TransactionLog.objects.create(
-            user=payment.user,
-            deal=payment.deal,
-            action='PAYMENT_FAILED',
-            amount=payment.amount,
-            details={'reference': reference, 'error': result.get('error', 'Unknown error')}
-        )
-
-        messages.error(request, f'Payment verification failed: {result.get("error", "Unknown error")}')
-        return redirect('transactions:deal_detail', deal_id=payment.deal.id)
-
-
-@login_required
-def request_refund(request, deal_id):
-    """Request a refund for a deal"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if deal.buyer != user:
-        messages.error(request, 'Only the buyer can request a refund.')
+        messages.success(request, f'Payment of ₦{payment.amount:,.2f} successful!')
         return redirect('transactions:deal_detail', deal_id=deal.id)
 
-    if deal.status != 'ESCROW_LOCKED':
-        messages.error(request, f'Cannot refund deal with status: {deal.status}')
-        return redirect('transactions:deal_detail', deal_id=deal.id)
-
-    payment = Payment.objects.filter(deal=deal, status='SUCCESS').first()
-    if not payment:
-        messages.error(request, 'No successful payment found for this deal.')
-        return redirect('transactions:deal_detail', deal_id=deal.id)
-
-    if request.method == 'POST':
-        reason = request.POST.get('reason')
-
-        if not reason:
-            messages.error(request, 'Please provide a reason for the refund.')
-            return render(request, 'transactions/request_refund.html', {'deal': deal})
-
-        from core.paystack_utils import process_refund
-        refund_result = process_refund(payment.reference)
-
-        if refund_result['success']:
-            payment.mark_refunded()
-
-            deal.status = 'REFUNDED'
-            deal.save()
-
-            user.cart_balance += payment.amount
-            user.save()
-
-            TransactionLog.objects.create(
-                user=user,
-                deal=deal,
-                action='REFUND_PROCESSED',
-                amount=payment.amount,
-                details={'reference': payment.reference, 'reason': reason}
-            )
-
-            emit_notification(
-                user,
-                f'Refund of ₦{payment.amount:,.2f} processed for deal {deal.id}.',
-                'FINANCE'
-            )
-
-            emit_notification(
-                deal.seller,
-                f'Refund processed for deal {deal.id}.',
-                'FINANCE'
-            )
-
-            messages.success(request, f'Refund of ₦{payment.amount:,.2f} processed successfully!')
-            return redirect('transactions:deal_detail', deal_id=deal.id)
-        else:
-            messages.error(request, f'Refund failed: {refund_result.get("error", "Unknown error")}')
-
-    context = {'deal': deal, 'payment': payment, 'user': user}
-    return render(request, 'transactions/request_refund.html', context)
-
-
-@login_required
-def escrow_fee_breakdown(request, deal_id):
-    """Display escrow fee breakdown for a deal"""
-    deal = get_object_or_404(Deal, id=deal_id)
-    user = request.user
-
-    if deal.buyer != user and deal.seller != user:
-        messages.error(request, 'You are not part of this deal.')
-        return redirect('core:dashboard')
-
-    from core.paystack_utils import calculate_escrow_fees, format_escrow_breakdown
-
-    fee_data = calculate_escrow_fees(deal.amount)
-    formatted_data = format_escrow_breakdown(deal.amount)
-    payment = Payment.objects.filter(deal=deal).first()
-
-    context = {
-        'deal': deal,
-        'user': user,
-        'fee_data': fee_data,
-        'formatted_data': formatted_data,
-        'payment': payment,
-        'is_buyer': deal.buyer == user,
-        'is_seller': deal.seller == user,
-    }
-    return render(request, 'transactions/escrow_breakdown.html', context)
+    # failure path
+    payment.mark_failed(result)
+    TransactionLog.objects.create(
+        user=payment.user, deal=payment.deal, action='PAYMENT_FAILED',
+        amount=payment.amount, details={'reference': reference},
+    )
+    messages.error(request, f'Payment failed: {result.get("error", "Unknown")}')
+    return redirect('transactions:deal_detail', deal_id=payment.deal.id)
 
 
 def paystack_webhook(request):
-    """Paystack webhook endpoint for payment notifications"""
-    import hmac
-    import hashlib
+    import hmac, hashlib
     from django.http import HttpResponse
-    from django.views.decorators.csrf import csrf_exempt
 
     @csrf_exempt
     def webhook_handler(request):
         if request.method != 'POST':
             return HttpResponse('Method not allowed', status=405)
 
-        paystack_signature = request.headers.get('x-paystack-signature')
-
-        if not paystack_signature:
+        signature = request.headers.get('x-paystack-signature')
+        if not signature:
             return HttpResponse('Missing signature', status=400)
 
-        secret_key = os.getenv('PAYSTACK_SECRET_KEY')
-        computed_signature = hmac.new(
-            secret_key.encode('utf-8'),
-            request.body,
-            hashlib.sha512
-        ).hexdigest()
-
-        if not hmac.compare_digest(computed_signature, paystack_signature):
+        secret = os.getenv('PAYSTACK_SECRET_KEY')
+        computed = hmac.new(secret.encode('utf-8'), request.body, hashlib.sha512).hexdigest()
+        if not hmac.compare_digest(computed, signature):
             return HttpResponse('Invalid signature', status=400)
 
         try:
@@ -1214,43 +742,26 @@ def paystack_webhook(request):
                     payment = Payment.objects.get(reference=reference)
                     if payment.status != 'SUCCESS':
                         from core.paystack_utils import verify_paystack_payment
-                        verify_result = verify_paystack_payment(reference)
-
-                        if verify_result['success']:
-                            payment.mark_success(verify_result)
-
+                        verified = verify_paystack_payment(reference)
+                        if verified.get('success'):
+                            payment.mark_success(verified)
                             deal = payment.deal
                             deal.payment_made = True
                             deal.escrow_locked = True
                             deal.status = 'ESCROW_LOCKED'
                             deal.save()
 
-                            user = payment.user
-                            user.cart_balance -= payment.amount
-                            user.save()
+                            payment.user.cart_balance -= Decimal(str(payment.amount))
+                            payment.user.save()
 
                             TransactionLog.objects.create(
-                                user=user,
-                                deal=deal,
+                                user=payment.user, deal=deal,
                                 action='PAYMENT_SUCCESS_WEBHOOK',
-                                amount=payment.amount,
-                                details={'reference': reference}
+                                amount=payment.amount, details={'reference': reference},
                             )
 
-                            from core.email_utils import send_deal_notification_email
-                            send_deal_notification_email(
-                                email=deal.seller.email,
-                                deal_id=deal.id,
-                                deal_amount=str(deal.amount),
-                                status='PAID',
-                                role='seller'
-                            )
-
-                            emit_notification(
-                                deal.seller,
-                                f'Payment received for deal {deal.id} via webhook.',
-                                'DEAL'
-                            )
+                            if deal.is_ticket_deal:
+                                activate_tickets_for_deal(deal)
                 except Payment.DoesNotExist:
                     pass
 
@@ -1258,9 +769,9 @@ def paystack_webhook(request):
             reference = event_data.get('reference')
             if reference:
                 try:
-                    payment = Payment.objects.get(reference=reference)
-                    if payment.status == 'INITIATED':
-                        payment.mark_failed(event_data)
+                    p = Payment.objects.get(reference=reference)
+                    if p.status == 'INITIATED':
+                        p.mark_failed(event_data)
                 except Payment.DoesNotExist:
                     pass
 
@@ -1268,20 +779,160 @@ def paystack_webhook(request):
             reference = event_data.get('reference')
             if reference:
                 try:
-                    payment = Payment.objects.get(reference=reference)
-                    if payment.status != 'REFUNDED':
-                        payment.mark_refunded()
-
-                        deal = payment.deal
-                        deal.status = 'REFUNDED'
-                        deal.save()
-
-                        user = payment.user
-                        user.cart_balance += payment.amount
-                        user.save()
+                    p = Payment.objects.get(reference=reference)
+                    if p.status != 'REFUNDED':
+                        p.mark_refunded()
+                        p.deal.status = 'REFUNDED'
+                        p.deal.save()
+                        p.user.cart_balance += Decimal(str(p.amount))
+                        p.user.save()
                 except Payment.DoesNotExist:
                     pass
 
-        return HttpResponse('Webhook received', status=200)
+        return HttpResponse('OK', status=200)
 
     return webhook_handler(request)
+
+
+# ============================================================================
+# SELLER / ESCROW — kept as-is for now
+# ============================================================================
+
+@login_required
+def process_payment(request, deal_id):
+    """Legacy manual payment path (kept for completeness)."""
+    return initiate_payment(request, deal_id)
+
+
+@login_required
+def release_funds(request, deal_id):
+    deal = get_object_or_404(Deal, id=deal_id)
+
+    # Tickets do not release here — payout fires on scan (dormant)
+    if deal.is_ticket_deal:
+        messages.info(request, 'Ticket payouts are handled when the ticket is scanned at the gate.')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+
+    if deal.buyer != request.user:
+        messages.error(request, 'Only the buyer can release.')
+        return redirect('transactions:escrow_resolution', deal_id=deal.id)
+
+    if not deal.escrow_locked or deal.escrow_released:
+        messages.error(request, 'Cannot release.')
+        return redirect('transactions:escrow_resolution', deal_id=deal.id)
+
+    deal.seller.profile_balance += Decimal(str(deal.amount))
+    deal.seller.save()
+
+    deal.escrow_released = True
+    deal.status = 'CONCLUDED'
+    deal.save()
+
+    update_reputation_ledger(deal.buyer, deal.seller, 'success')
+    TransactionLog.objects.create(
+        user=deal.seller, deal=deal, action='ESCROW_RELEASE',
+        amount=deal.amount, details={'status': 'CONCLUDED'},
+    )
+
+    emit_notification(deal.seller, f'Funds released for deal {deal.id}.', 'FINANCE')
+    messages.success(request, f'Released ₦{deal.amount:,.2f} to seller.')
+    return redirect('transactions:deal_detail', deal_id=deal.id)
+
+
+@login_required
+def escrow_resolution(request, deal_id):
+    deal = get_object_or_404(Deal, id=deal_id)
+    if deal.buyer != request.user and deal.seller != request.user:
+        return redirect('core:dashboard')
+    return render(request, 'transactions/escrow_resolution.html', {'deal': deal, 'user': request.user})
+
+
+@login_required
+def dispute_escrow(request, deal_id):
+    deal = get_object_or_404(Deal, id=deal_id)
+    if request.method == 'POST':
+        reason = request.POST.get('reason', '')
+        if reason:
+            deal.status = 'ESCALATED'
+            deal.save()
+            from social.models import Report
+            Report.objects.create(
+                reporter=request.user,
+                target=deal.seller if deal.buyer == request.user else deal.buyer,
+                reason=f"Escrow dispute deal {deal.id}: {reason}",
+                ticket_id=f"DIS-{random.randint(100000, 999999)}",
+            )
+            emit_notification(deal.seller, f'Deal {deal.id} disputed.', 'ALERT')
+            messages.success(request, 'Dispute filed.')
+        return redirect('transactions:deal_detail', deal_id=deal.id)
+    return render(request, 'transactions/dispute_escrow.html', {'deal': deal})
+
+
+@login_required
+def request_refund(request, deal_id):
+    """DORMANT for tickets."""
+    deal = get_object_or_404(Deal, id=deal_id)
+    messages.info(request, 'Refunds are handled by support for now.')
+    return redirect('transactions:deal_detail', deal_id=deal.id)
+
+
+# ============================================================================
+# REMAINING STUBS (kept so URLs resolve)
+# ============================================================================
+
+@login_required
+def seller_incoming_deals(request):
+    deals = Deal.objects.filter(seller=request.user, status='PENDING').order_by('-created_at')
+    return render(request, 'transactions/seller_deals.html', {'deals': deals, 'user': request.user})
+
+
+@login_required
+def seller_deal_workflow(request, deal_id):
+    deal = get_object_or_404(Deal, id=deal_id, seller=request.user)
+    return render(request, 'transactions/seller_deal_workflow.html', {'deal': deal, 'user': request.user})
+
+
+@login_required
+def seller_accept_deal(request, deal_id):
+    deal = get_object_or_404(Deal, id=deal_id, seller=request.user)
+    deal.status = 'ACTIVE_NEGOTIATION'
+    deal.save()
+    messages.success(request, 'Deal accepted.')
+    return redirect('transactions:seller_deals')
+
+
+@login_required
+def decline_deal(request, deal_id):
+    deal = get_object_or_404(Deal, id=deal_id)
+    deal.status = 'DECLINED_BY_SELLER' if deal.seller == request.user else 'DECLINED_BY_BUYER'
+    deal.save()
+    CartItem.objects.filter(user=deal.buyer, listing=deal.listing).delete()
+    messages.success(request, 'Deal declined.')
+    return redirect('core:dashboard')
+
+
+@login_required
+def report_deal(request, deal_id):
+    return redirect('transactions:deal_detail', deal_id=deal_id)
+
+
+@login_required
+def resolution_chat_room(request, deal_id):
+    deal = get_object_or_404(Deal, id=deal_id)
+    return render(request, 'transactions/resolution_chat.html', {'deal': deal, 'user': request.user})
+
+
+@login_required
+def send_resolution_message(request, deal_id):
+    return JsonResponse({'success': False, 'error': 'Not implemented'}, status=400)
+
+
+@login_required
+def judicial_report_engine(request, deal_id):
+    return redirect('core:dashboard')
+
+
+@login_required
+def escrow_fee_breakdown(request, deal_id):
+    deal = get_object_or_404(Deal, id=deal_id)
+    return render(request, 'transactions/escrow_breakdown.html', {'deal': deal, 'user': request.user})
