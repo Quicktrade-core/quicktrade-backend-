@@ -33,9 +33,10 @@ from rest_framework.authtoken.models import Token
 # ============================================================================
 # DEV TOGGLE
 # ============================================================================
-# Set OTP_BYPASS=True in .env (or on Render environment) to accept any
-# 6-digit code during registration. NEVER leave this on in production with
-# real users.
+# Set OTP_BYPASS=True in .env (or on Render environment) to:
+#   1. Skip the actual email send (so we don't hang on Render's SMTP block)
+#   2. Accept any 6-digit code on verify-otp
+# NEVER leave this on in production with real users.
 # ============================================================================
 OTP_BYPASS = getattr(django_settings, 'OTP_BYPASS', False)
 
@@ -134,7 +135,20 @@ def register_view(request):
         purpose='REGISTRATION'
     )
 
-    # 7. Send
+    # 7. Send (or skip when OTP_BYPASS is on)
+    if OTP_BYPASS:
+        # DEV MODE: skip the actual email so we don't hang on Render's SMTP block
+        print(f"[OTP] DEV BYPASS — skipping email. Code would be: {otp_code}")
+        return JsonResponse({
+            'success': True,
+            'data': {
+                'user_id': user.id,
+                'email': user.email,
+                'message': 'OTP bypass active — enter any 6-digit code'
+            }
+        })
+
+    # Normal mode: actually send
     otp_result = send_otp_email(email, otp_code, purpose="registration")
 
     if otp_result['success']:
@@ -200,11 +214,11 @@ def verify_otp_view(request):
         user.is_active = True
         user.save(update_fields=['primary_verified', 'is_active'])
 
-        # Try to send welcome email, but don't block if it fails
+        # Try welcome email (best effort — will fail silently if SMTP is blocked)
         try:
             send_welcome_email(user.email, user.first_name or user.username)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[WELCOME] skipped (OTP bypass active): {e}")
 
         # Log the user in
         login(request, user)
@@ -306,6 +320,14 @@ def resend_otp_view(request):
         expires_at=generate_otp_expiry(),
         purpose='REGISTRATION'
     )
+
+    # Skip email when bypass is active
+    if OTP_BYPASS:
+        print(f"[OTP] DEV BYPASS — skipping resend email. Code would be: {otp_code}")
+        return JsonResponse({
+            'success': True,
+            'message': 'OTP bypass active — enter any 6-digit code'
+        })
 
     otp_result = send_otp_email(email, otp_code, purpose="registration")
 
@@ -503,7 +525,7 @@ def select_mode_view(request):
 
 
 # ============================================================================
-# PASSWORD MANAGEMENT (JSON)
+# PASSWORD MANAGEMENT
 # ============================================================================
 
 @csrf_exempt
@@ -538,6 +560,14 @@ def forgotten_password_gate(request):
     )
 
     request.session['password_reset_user_id'] = user.id
+
+    # Skip email when bypass is active
+    if OTP_BYPASS:
+        print(f"[OTP] DEV BYPASS — skipping reset email. Code would be: {otp_code}")
+        return JsonResponse({
+            'success': True,
+            'message': 'OTP bypass active — enter any 6-digit code'
+        })
 
     otp_result = send_otp_email(email, otp_code, purpose="password_reset")
     if otp_result['success']:
