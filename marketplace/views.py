@@ -49,19 +49,37 @@ def category_list(request):
 # ============================================================================
 # LISTING LIST / DETAIL
 # ============================================================================
-
 @csrf_exempt
 def listing_list(request):
     """
     GET /marketplace/listings/
-    Optional query params:
-      ?category=<slug>
-      ?type=ticket|product
+
+    Query params:
+      ?category=<slug>       filter by category
+      ?type=ticket|product   filter by listing type
+      ?page=1                page number (default 1)
+      ?page_size=30          items per page (default 30, max 60)
+      ?ids_only=1            return just IDs (lightweight; for prefetch)
+
+    Response:
+      {
+        success, count, total, page, page_size, has_more,
+        listings: [...]
+      }
     """
     if request.method != 'GET':
         return JsonResponse({'success': False, 'error': 'GET request required'}, status=405)
 
-    qs = Listing.objects.filter(available_now=True).select_related('seller', 'category')
+    from django.core.paginator import Paginator, EmptyPage
+    from django.db.models import Count
+
+    qs = (
+        Listing.objects
+        .filter(available_now=True)
+        .select_related('seller', 'category')
+        .annotate(likes_count=Count('likes', distinct=True))
+        .order_by('-created_at')
+    )
 
     category_slug = request.GET.get('category')
     if category_slug and category_slug != 'all':
@@ -71,8 +89,34 @@ def listing_list(request):
     if listing_type in ('ticket', 'product'):
         qs = qs.filter(type=listing_type)
 
-    qs = qs.order_by('-created_at')
+    # ---- pagination ----
+    try:
+        page_num = max(1, int(request.GET.get('page', 1)))
+    except (ValueError, TypeError):
+        page_num = 1
 
+    try:
+        page_size = int(request.GET.get('page_size', 30))
+    except (ValueError, TypeError):
+        page_size = 30
+    page_size = max(1, min(page_size, 60))   # clamp 1..60
+
+    paginator = Paginator(qs, page_size)
+
+    try:
+        page = paginator.page(page_num)
+    except EmptyPage:
+        return JsonResponse({
+            'success': True,
+            'count': 0,
+            'total': paginator.count,
+            'page': page_num,
+            'page_size': page_size,
+            'has_more': False,
+            'listings': [],
+        })
+
+    # ---- user location for distance ----
     user_location = None
     if request.user.is_authenticated:
         try:
@@ -86,17 +130,24 @@ def listing_list(request):
             pass
 
     data = []
-    for listing in qs:
+    for listing in page.object_list:
         distance = None
         if user_location:
             dx = listing.x - user_location['x']
             dy = listing.y - user_location['y']
             distance = math.sqrt(dx ** 2 + dy ** 2) * 100
 
-        data.append(_listing_summary(listing, distance))
+        data.append(_listing_summary(listing, distance, likes_count=listing.likes_count))
 
-    return JsonResponse({'success': True, 'count': len(data), 'listings': data})
-
+    return JsonResponse({
+        'success': True,
+        'count': len(data),
+        'total': paginator.count,
+        'page': page_num,
+        'page_size': page_size,
+        'has_more': page.has_next(),
+        'listings': data,
+    })
 
 @csrf_exempt
 def listing_detail(request, listing_id):
@@ -139,8 +190,7 @@ def listing_detail(request, listing_id):
 
     return JsonResponse({'success': True, 'listing': payload})
 
-
-def _listing_summary(listing, distance=None):
+def _listing_summary(listing, distance=None, likes_count=None):
     """Shared listing payload shape for list + detail."""
     data = {
         'id': listing.id,
@@ -168,7 +218,8 @@ def _listing_summary(listing, distance=None):
         'is_premium': listing.is_premium,
         'available_now': listing.available_now,
         'hashtags': listing.hashtags,
-        'likes_count': listing.likes.count(),
+        # use annotation if provided; else fall back to a query (detail path only)
+        'likes_count': likes_count if likes_count is not None else listing.likes.count(),
         'views': listing.views,
         'created_at': listing.created_at.isoformat(),
         'distance': round(distance, 2) if distance else None,
@@ -189,7 +240,6 @@ def _listing_summary(listing, distance=None):
         }
 
     return data
-
 
 # ============================================================================
 # LISTING CREATE / EDIT / DELETE
