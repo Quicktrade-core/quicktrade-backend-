@@ -173,8 +173,6 @@ def verify_otp_view(request):
     """
     Verify OTP for registration.
     POST /accounts/verify-otp/
-
-    If OTP_BYPASS is True (env var), any 6-digit code is accepted.
     """
     if request.method != 'POST':
         return JsonResponse({'success': False, 'error': 'POST request required for OTP verification'}, status=405)
@@ -214,11 +212,8 @@ def verify_otp_view(request):
         user.is_active = True
         user.save(update_fields=['primary_verified', 'is_active'])
 
-        # Try welcome email (best effort — will fail silently if SMTP is blocked)
-        try:
-            send_welcome_email(user.email, user.first_name or user.username)
-        except Exception as e:
-            print(f"[WELCOME] skipped (OTP bypass active): {e}")
+        # ⚠️ DEV MODE: do NOT send welcome email — SMTP is blocked on Render and
+        # the connect hangs for 60s, killing the worker. Skip entirely.
 
         # Log the user in
         login(request, user)
@@ -263,7 +258,11 @@ def verify_otp_view(request):
         user.is_active = True
         user.save(update_fields=['primary_verified', 'is_active'])
 
-        send_welcome_email(user.email, user.first_name or user.username)
+        # Best effort — don't let a failed email break login
+        try:
+            send_welcome_email(user.email, user.first_name or user.username)
+        except Exception as e:
+            print(f"[WELCOME] failed: {e}")
 
         login(request, user)
         request.session.save()
@@ -290,7 +289,6 @@ def verify_otp_view(request):
     if otp:
         return JsonResponse({'success': False, 'error': 'OTP has expired. Please request a new one.'}, status=400)
     return JsonResponse({'success': False, 'error': 'Invalid OTP code. Please try again.'}, status=400)
-
 
 @csrf_exempt
 @require_http_methods(["POST"])
