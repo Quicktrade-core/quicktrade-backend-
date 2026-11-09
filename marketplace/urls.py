@@ -7,7 +7,14 @@ app_name = 'marketplace'
 urlpatterns = [
     # Categories
     path('categories/', views.category_list, name='category_list'),
+     # Categories
 
+    # Search suggestions (autocomplete) — ADD THIS LINE
+    path('search/suggest/', views.search_suggest, name='search_suggest'),
+
+    path('search/suggest/', views.search_suggest, name='search_suggest'),
+    path('search/discovery/', views.search_discovery, name='search_discovery'),
+    # ... rest of your routes
     # Listings
     path('listings/', views.listing_list, name='listing_list'),
     path('listings/<str:listing_id>/', views.listing_detail, name='listing_detail'),

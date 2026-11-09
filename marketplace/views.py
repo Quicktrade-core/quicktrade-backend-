@@ -57,21 +57,21 @@ def listing_list(request):
     Query params:
       ?category=<slug>       filter by category
       ?type=ticket|product   filter by listing type
-      ?page=1                page number (default 1)
-      ?page_size=30          items per page (default 30, max 60)
-      ?ids_only=1            return just IDs (lightweight; for prefetch)
-
-    Response:
-      {
-        success, count, total, page, page_size, has_more,
-        listings: [...]
-      }
+      ?q=<term>              advanced search (relevance-ranked + synonyms + suggestions)
+      ?page=1
+      ?page_size=30
     """
     if request.method != 'GET':
         return JsonResponse({'success': False, 'error': 'GET request required'}, status=405)
 
     from django.core.paginator import Paginator, EmptyPage
     from django.db.models import Count
+    from core.search_utils import (
+        build_search_query,
+        build_suggestions,
+        extract_related_terms,
+        highlight_matches,
+    )
 
     qs = (
         Listing.objects
@@ -89,6 +89,13 @@ def listing_list(request):
     if listing_type in ('ticket', 'product'):
         qs = qs.filter(type=listing_type)
 
+    q = (request.GET.get('q') or '').strip()
+
+    # ---- Advanced search ----
+    suggestions = []
+    if q:
+        qs = build_search_query(qs, q)
+
     # ---- pagination ----
     try:
         page_num = max(1, int(request.GET.get('page', 1)))
@@ -99,24 +106,16 @@ def listing_list(request):
         page_size = int(request.GET.get('page_size', 30))
     except (ValueError, TypeError):
         page_size = 30
-    page_size = max(1, min(page_size, 60))   # clamp 1..60
+    page_size = max(1, min(page_size, 60))
 
     paginator = Paginator(qs, page_size)
 
     try:
         page = paginator.page(page_num)
     except EmptyPage:
-        return JsonResponse({
-            'success': True,
-            'count': 0,
-            'total': paginator.count,
-            'page': page_num,
-            'page_size': page_size,
-            'has_more': False,
-            'listings': [],
-        })
+        page = None
 
-    # ---- user location for distance ----
+    # ---- user location ----
     user_location = None
     if request.user.is_authenticated:
         try:
@@ -130,22 +129,47 @@ def listing_list(request):
             pass
 
     data = []
-    for listing in page.object_list:
-        distance = None
-        if user_location:
-            dx = listing.x - user_location['x']
-            dy = listing.y - user_location['y']
-            distance = math.sqrt(dx ** 2 + dy ** 2) * 100
+    if page:
+        for listing in page.object_list:
+            distance = None
+            if user_location:
+                dx = listing.x - user_location['x']
+                dy = listing.y - user_location['y']
+                distance = math.sqrt(dx ** 2 + dy ** 2) * 100
 
-        data.append(_listing_summary(listing, distance, likes_count=listing.likes_count))
+            item = _listing_summary(listing, distance, likes_count=listing.likes_count)
+
+            # Add match highlighting when a query is present
+            if q:
+                item['highlighted_title'] = highlight_matches(listing.title, q)
+                item['highlighted_description'] = highlight_matches(listing.description, q)
+            data.append(item)
+
+    # ---- "Did you mean?" ----
+    if q and len(data) < 3:
+        # Only bother when the results are thin
+        candidate_titles = (
+            Listing.objects
+            .filter(available_now=True)
+            .values_list('title', flat=True)[:500]
+        )
+        suggestions = build_suggestions(q, list(candidate_titles))
+
+    # ---- Related keywords ----
+    related_terms = extract_related_terms(data) if data else []
+
+    total = paginator.count
 
     return JsonResponse({
         'success': True,
         'count': len(data),
-        'total': paginator.count,
+        'total': total,
         'page': page_num,
         'page_size': page_size,
-        'has_more': page.has_next(),
+        'has_more': bool(page and page.has_next()),
+        'query': q,
+        'suggestions': suggestions,
+        'related_terms': related_terms,
         'listings': data,
     })
 
@@ -704,6 +728,7 @@ def video_detail(request, video_id):
     })
 
 
+
 @csrf_exempt
 @api_login_required
 def video_create(request):
@@ -768,3 +793,113 @@ def add_video_comment(request, video_id):
     if video.creator != request.user:
         emit_notification(video.creator, f'{request.user.username} commented on your video.', 'COMMENT', source_user=request.user)
     return JsonResponse({'success': True, 'data': {'id': comment.id, 'content': comment.content}})
+
+
+@csrf_exempt
+def search_suggest(request):
+    """
+    GET /marketplace/search/suggest/?q=<term>
+
+    Lightweight autocomplete endpoint. Returns:
+      - up to 5 matching listing titles
+      - up to 3 category suggestions
+      - up to 3 hashtag suggestions
+
+    Fast — only scans the first ~200 rows of titles. No pagination needed.
+    """
+    if request.method != 'GET':
+        return JsonResponse({'success': False, 'error': 'GET required'}, status=405)
+
+    from django.db.models import Q
+    from marketplace.models import Category
+
+    q = (request.GET.get('q') or '').strip()
+    if not q:
+        return JsonResponse({'success': True, 'titles': [], 'categories': [], 'hashtags': []})
+
+    # Titles
+    titles = list(
+        Listing.objects
+        .filter(available_now=True)
+        .filter(Q(title__icontains=q) | Q(hashtags__icontains=q))
+        .values_list('title', flat=True)
+        .distinct()[:5]
+    )
+
+    # Categories
+    categories = list(
+        Category.objects
+        .filter(is_active=True)
+        .filter(name__icontains=q)
+        .values_list('name', flat=True)[:3]
+    )
+
+    # Hashtags — pull from listings that match
+    hashtag_set = set()
+    for tags in (
+        Listing.objects
+        .filter(available_now=True)
+        .filter(Q(title__icontains=q) | Q(hashtags__icontains=q))
+        .values_list('hashtags', flat=True)[:20]
+    ):
+        for tag in (tags or []):
+            clean = str(tag).lstrip("#").strip().lower()
+            if q.lower() in clean:
+                hashtag_set.add(f"#{clean}")
+        if len(hashtag_set) >= 3:
+            break
+
+    return JsonResponse({
+        'success': True,
+        'titles': titles,
+        'categories': categories,
+        'hashtags': list(hashtag_set)[:3],
+    })
+
+@csrf_exempt
+def search_discovery(request):
+    """
+    GET /marketplace/search/discovery/
+
+    Returns the "search page landing" content:
+      - 15 recent products (for the initial grid)
+      - 5 top categories (for the suggestions strip)
+
+    Used when the user opens /search with no ?q= param.
+    """
+    if request.method != 'GET':
+        return JsonResponse({'success': False, 'error': 'GET required'}, status=405)
+
+    from django.db.models import Count
+    from marketplace.models import Category
+
+    # 15 most recent available products
+    recent = (
+        Listing.objects
+        .filter(available_now=True)
+        .select_related('seller', 'category')
+        .annotate(likes_count=Count('likes', distinct=True))
+        .order_by('-created_at')[:15]
+    )
+
+    products = [
+        _listing_summary(item, None, likes_count=item.likes_count)
+        for item in recent
+    ]
+
+    # 5 top categories by listing count
+    top_categories = (
+        Category.objects
+        .filter(is_active=True)
+        .exclude(slug='other')
+        .annotate(num_listings=Count('listings', filter=models.Q(listings__available_now=True)))
+        .order_by('-num_listings', 'order')[:5]
+    )
+
+    suggestions = [c.name for c in top_categories]
+
+    return JsonResponse({
+        'success': True,
+        'products': products,
+        'suggestions': suggestions,
+    })
