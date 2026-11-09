@@ -122,6 +122,7 @@ CSRF_TRUSTED_ORIGINS = [
     'https://deployedfrontend.vercel.app',
     'https://deployedfrontend.onrender.com',
     'https://quicktrade-frontend-9dgp.onrender.com',
+    'https://quicktrade-frontend2.vercel.app'
 ]
 
 # --- CORS ---
@@ -134,6 +135,7 @@ CORS_ALLOWED_ORIGINS = [
     'https://deployedfrontend.vercel.app',
     'https://deployedfrontend.onrender.com',
     'https://quicktrade-frontend-9dgp.onrender.com',
+    'https://quicktrade-frontend2.vercel.app'
 ]
 
 # Allow all Vercel preview URLs for this project.
